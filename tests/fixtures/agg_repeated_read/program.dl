@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : agg_repeated_read
+// Feature : a rule that reads one relation several times beside an
+//           aggregate over it plans and counts per group
+// Covers  : the aggregate's own read witnessing two of the rule's, so that
+//           a later join has the body of an earlier one; a group with no
+//           match counts 0
+// ============================================================================
+
+.decl W(x: symbol, v: int32)
+.input W(IO="file", filename="W.csv", delimiter=",")
+
+.decl Out(x: symbol, n: int32)
+Out(x, n) :- W("a", _), W(x, _), W(_, v), n = count : W(x, v).
+.output Out

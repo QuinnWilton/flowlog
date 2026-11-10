@@ -352,9 +352,10 @@ impl StratumPlanner {
     /// The cheapest way to provide the needed members of one body group:
     /// which members to compute and, for each needed member left out, the
     /// computed member serving it. A computed member keeps the members it
-    /// reads computed, and a prelude is computed in every choice: it is
-    /// paid for already, so it weighs the same in each and never decides
-    /// between them. Cost is joins computed, then maps (computed maps and
+    /// reads computed, no member is served by one that is computed from
+    /// it, however far up, and a prelude is computed in every choice: it
+    /// is paid for already, so it weighs the same in each and never
+    /// decides between them. Cost is joins computed, then maps (computed maps and
     /// served members alike), then members served rather than kept, then
     /// the width of the servers read, then the earliest members; exact up
     /// to [`EXACT_COVER_LIMIT`] members of this stratum in the group,
@@ -407,6 +408,24 @@ impl StratumPlanner {
                 .filter(|&server| computed[server] && covers[member][server])
                 .min_by_key(|&server| (width(server), server))
         };
+        // A member of the group can read another through transformations
+        // of other bodies: a join that reads one relation twice has the
+        // body of the join before it when the second read adds nothing.
+        // Serving the earlier member from the later would then feed the
+        // later its own rows.
+        let reads = self.reads_within(preludes, group);
+        let acyclic = |computed: &[bool]| {
+            let edges: Vec<Vec<usize>> = (0..n)
+                .map(|member| {
+                    if computed[member] {
+                        reads[member].clone()
+                    } else {
+                        server_for(member, computed).into_iter().collect()
+                    }
+                })
+                .collect();
+            is_acyclic(&edges)
+        };
         let valid = |computed: &[bool]| {
             (0..n).all(|member| {
                 if computed[member] {
@@ -414,7 +433,7 @@ impl StratumPlanner {
                 } else {
                     !fixed[member] && (!needed[member] || server_for(member, computed).is_some())
                 }
-            })
+            }) && acyclic(computed)
         };
         let cost = |computed: &[bool]| {
             let chosen: Vec<usize> = (0..n).filter(|&member| computed[member]).collect();
@@ -459,7 +478,15 @@ impl StratumPlanner {
                     )
                 })?
         } else {
-            greedy_cover(&covers, &inputs, needed, &fixed)?
+            // The greedy choice keeps only what a member reads directly
+            // computed; where that leaves a member served by its own
+            // reader, it is made again keeping everything a member reads.
+            let computed = greedy_cover(&covers, &inputs, needed, &fixed)?;
+            if acyclic(&computed) {
+                computed
+            } else {
+                greedy_cover(&covers, &reads, needed, &fixed)?
+            }
         };
         let served = (0..n)
             .filter(|&member| !computed[member] && needed[member])
@@ -481,6 +508,55 @@ impl StratumPlanner {
                 .collect(),
             served,
         })
+    }
+
+    /// For each member of `group`, by position, the positions of the
+    /// members it is computed from: those whose output it reads, directly
+    /// or through any other transformations of the stratum. A group of one
+    /// has nothing to decide, and is not searched.
+    fn reads_within(&self, preludes: &[Transformation], group: &[usize]) -> Vec<Vec<usize>> {
+        if group.len() < 2 {
+            return vec![Vec::new(); group.len()];
+        }
+        let producers: HashMap<u64, usize> = self
+            .transformations
+            .iter()
+            .enumerate()
+            .map(|(index, tx)| (tx.output().fingerprint(), index))
+            .collect();
+        let positions: HashMap<u64, usize> = group
+            .iter()
+            .enumerate()
+            .map(|(position, &member)| {
+                (
+                    self.member(preludes, member).output().fingerprint(),
+                    position,
+                )
+            })
+            .collect();
+        group
+            .iter()
+            .map(|&member| {
+                let mut seen: HashSet<u64> = HashSet::default();
+                let mut pending = self.member(preludes, member).input_fingerprints();
+                let mut read = Vec::new();
+                while let Some(input) = pending.pop() {
+                    if !seen.insert(input) {
+                        continue;
+                    }
+                    if let Some(&position) = positions.get(&input) {
+                        read.push(position);
+                    }
+                    // A prelude's inputs are produced before this stratum,
+                    // where no member of it is.
+                    if let Some(&producer) = producers.get(&input) {
+                        pending.extend(self.transformations[producer].input_fingerprints());
+                    }
+                }
+                read.sort_unstable();
+                read
+            })
+            .collect()
     }
 
     /// The map that produces `served`'s output collection from `server`'s,
@@ -616,6 +692,25 @@ const EXACT_COVER_LIMIT: usize = 12;
 struct Cover {
     computed: HashSet<usize>,
     served: HashMap<usize, usize>,
+}
+
+/// Whether the graph with an edge from each node to each of `edges[node]`
+/// has no cycle.
+fn is_acyclic(edges: &[Vec<usize>]) -> bool {
+    // Nodes leave as their edges all lead to nodes that left already; a
+    // cycle's nodes never do.
+    let mut left = vec![false; edges.len()];
+    loop {
+        let leaving: Vec<usize> = (0..edges.len())
+            .filter(|&node| !left[node] && edges[node].iter().all(|&next| left[next]))
+            .collect();
+        if leaving.is_empty() {
+            return left.iter().all(|&left| left);
+        }
+        for node in leaving {
+            left[node] = true;
+        }
+    }
 }
 
 /// A valid choice of computed members for a group too large to search:
@@ -1349,6 +1444,34 @@ mod tests {
             txs.iter()
                 .any(|tx| matches!(tx, Transformation::AggToRow { .. }) && reads_join(tx)),
             "CountAB's aggregate reads the join"
+        );
+        assert!(producers_precede_readers(stratum));
+    }
+
+    /// `W(x, v)` witnesses the reads `W(x, _)` and `W(_, v)`, so the
+    /// semijoin that adds it has the body of the first join, `W("a", _),
+    /// W(x, _)`, two joins before it, and carries the `x` that join
+    /// outputs. The first join is not served from the semijoin computed
+    /// from it: both stay, and the plan has an order.
+    #[test]
+    fn a_join_is_not_served_by_one_computed_from_it() {
+        let pp = program_planner(
+            "\
+            .decl W(x: string, v: int32)\n\
+            .decl Out(x: string, n: int32)\n\
+            .input W(IO=\"file\", filename=\"W.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(x, n) :- W(\"a\", _), W(x, _), W(_, v), n = count : W(x, v).\n",
+        );
+        let stratum = &pp.strata()[0];
+        let txs = stratum.non_recursive_transformations();
+
+        assert_eq!(
+            txs.iter()
+                .filter(|tx| !tx.is_unary() && !matches!(tx, Transformation::AggToRow { .. }))
+                .count(),
+            3,
+            "the two joins and the semijoin are all computed"
         );
         assert!(producers_precede_readers(stratum));
     }
