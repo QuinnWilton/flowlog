@@ -12,6 +12,18 @@
 //! P(x) :- x = 1 + 2.                      =>  body empties; fold makes P(3)
 //! ```
 //!
+//! A literal holds only where its expressions have a value, and `t = expr`
+//! is a literal: a binding that divides by zero in `expr` derives no row,
+//! whether or not anything reads `t`. Where the head or a comparison reads
+//! `t`, the substituted `expr` is evaluated there and its row dropped. Where
+//! nothing does, the literal stays as the test `expr = expr`, which holds
+//! exactly where `expr` has a value.
+//!
+//! ```text
+//! R(x) :- A(x, y), t = x / y.             =>  R(x) :- A(x, y), x / y = x / y.
+//! R(x) :- A(x, y), t = x band y.          =>  R(x) :- A(x, y).
+//! ```
+//!
 //! [`substitute_assignments`] drives [`substitute_rule`] per rule; a rule left
 //! with an empty body becomes a fact in the fold stage.
 
@@ -45,8 +57,15 @@ pub(crate) fn substitute_assignments(rules: &mut [FlowLogRule]) -> Result<(), Pa
 /// the fold stage materializes it.
 fn substitute_rule(rule: &mut FlowLogRule) -> Result<(), ParseError> {
     let bound: HashSet<Variable> = rule.bound_vars().into_iter().cloned().collect();
+    let read: HashSet<Variable> = rule
+        .head()
+        .head_arguments()
+        .iter()
+        .flat_map(HeadArg::vars)
+        .cloned()
+        .collect();
     let mut rhs = rule.rhs().to_vec();
-    let resolved = substitute_body(&mut rhs, bound)?;
+    let resolved = substitute_body(&mut rhs, bound, &read)?;
     for (var, value) in &resolved {
         subst_head(rule, var, value);
     }
@@ -58,11 +77,16 @@ fn substitute_rule(rule: &mut FlowLogRule) -> Result<(), ParseError> {
 /// before it: the rule's binders for the rule body, the enclosing bodies'
 /// plus its own for an aggregate's. Returns the substitutions made, in
 /// order, for the caller to apply to what reads the body's variables: the
-/// head, or the aggregate's target. Each aggregate of the body then gets the
-/// same treatment, so an assignment inside braces is substituted within them.
+/// head, or the aggregate's target, whose variables are `read`. Each
+/// aggregate of the body then gets the same treatment, so an assignment
+/// inside braces is substituted within them.
+///
+/// An assignment of a partial expression to a variable that neither `read`
+/// nor a comparison of the body names leaves the test `expr = expr` behind.
 fn substitute_body(
     body: &mut Vec<Predicate>,
     mut bound: HashSet<Variable>,
+    read: &HashSet<Variable>,
 ) -> Result<Vec<(Variable, Arithmetic)>, ParseError> {
     // Discover assignment comparisons to a fixpoint. `assignment_idx` records
     // which `body` slots are consumed (assignments and destructures, dropped
@@ -107,6 +131,31 @@ fn substitute_body(
         }
     }
 
+    // The assigned variables whose values the rule evaluates: those `read`
+    // or a comparison that stays names, and those the value of such a one
+    // names, since a value is evaluated with everything inside it. An atom
+    // takes no computed value, and an aggregate evaluates what it reads
+    // once per match, so never for a group without one.
+    let mut evaluated: HashSet<Variable> = read.clone();
+    let kept = body
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !assignment_idx.contains(i))
+        .map(|(_, pred)| pred)
+        .chain(&destructure_filters);
+    for pred in kept {
+        if let Predicate::Compare(expr) = pred {
+            evaluated.extend(expr.vars_set().into_iter().cloned());
+        }
+    }
+    // A value names only variables assigned before it, so one pass from
+    // the last assignment reaches them all.
+    for (var, value) in order.iter().rev() {
+        if evaluated.contains(var) {
+            evaluated.extend(value.vars().into_iter().cloned());
+        }
+    }
+
     // Back-substitute so each binding is expressed only over variables that
     // positive atoms or aggregates bind, and constants.
     let mut resolved: Vec<(Variable, Arithmetic)> = Vec::with_capacity(order.len());
@@ -118,6 +167,19 @@ fn substitute_body(
     }
 
     if !resolved.is_empty() || !assignment_idx.is_empty() {
+        let guards: Vec<Predicate> = resolved
+            .iter()
+            .filter(|(var, value)| value.is_partial() && !evaluated.contains(var))
+            .map(|(_, value)| {
+                Predicate::Compare(ComparisonExpr::new(
+                    value.clone(),
+                    ComparisonOperator::Equal,
+                    value.clone(),
+                    value.span(),
+                ))
+            })
+            .collect();
+
         let mut new_body: Vec<Predicate> = Vec::with_capacity(body.len());
         for (i, mut pred) in std::mem::take(body).into_iter().enumerate() {
             if assignment_idx.contains(&i) {
@@ -136,6 +198,7 @@ fn substitute_body(
             }
             new_body.push(filt);
         }
+        new_body.extend(guards);
         *body = new_body;
     }
 
@@ -146,7 +209,11 @@ fn substitute_body(
         let mut inner_bound = bound.clone();
         inner_bound.extend(aggregate.bound_vars().into_iter().cloned());
         let mut inner = std::mem::take(aggregate.body_mut());
-        let inner_resolved = substitute_body(&mut inner, inner_bound)?;
+        let inner_read: HashSet<Variable> = aggregate
+            .target()
+            .map(|target| target.vars().into_iter().cloned().collect())
+            .unwrap_or_default();
+        let inner_resolved = substitute_body(&mut inner, inner_bound, &inner_read)?;
         *aggregate.body_mut() = inner;
         if let Some(target) = aggregate.target_mut() {
             for (var, value) in &inner_resolved {
@@ -437,6 +504,49 @@ mod tests {
             compare_vars.iter().all(|v| v == "x"),
             "assignment vars must be fully substituted away: {rule}"
         );
+    }
+
+    /// A literal holds only where its expressions have a value. An
+    /// assignment nothing evaluates would take its literal away with it, so
+    /// one of a partial expression stays as the test that the expression
+    /// has a value; a total one, or one the head, a comparison, or a later
+    /// assignment that is itself evaluated reads, leaves nothing behind.
+    // Cases: rule, substituted.
+    #[rstest]
+    #[case::unread_quotient("R(x) :- A(x, y), t = x / y.", "r(x) :- A(x, y), x / y = x / y.")]
+    #[case::unread_built_in(
+        "R(s) :- T(s), n = to_number(s).",
+        "r(s) :- T(s), to_number(s) = to_number(s)."
+    )]
+    #[case::unread_total("R(x) :- A(x, y), t = x band y.", "r(x) :- A(x, y).")]
+    #[case::read_by_the_head("R(t) :- A(x, y), t = x / y.", "r(x / y) :- A(x, y).")]
+    #[case::read_by_a_comparison(
+        "R(x) :- A(x, y), t = x / y, t > 1.",
+        "r(x) :- A(x, y), (x / y) > 1."
+    )]
+    #[case::read_through_a_later_assignment(
+        "R(u) :- A(x, y), t = x / y, u = t band 1.",
+        "r((x / y) band 1) :- A(x, y)."
+    )]
+    #[case::read_only_by_an_aggregate(
+        "R(x, c) :- A(x, y), t = x / y, c = count : { B(z), z > t }.",
+        "r(x, @agg_0) :- A(x, y), @agg_0 = count : { B(z), z > (x / y) }, x / y = x / y."
+    )]
+    #[case::unread_inside_an_aggregate(
+        "R(c) :- c = count : { A(x, y), t = x / y }.",
+        "r(@agg_0) :- @agg_0 = count : { A(x, y), x / y = x / y }."
+    )]
+    #[case::target_inside_an_aggregate(
+        "R(s) :- s = sum t : { A(x, y), t = x / y }.",
+        "r(@agg_0) :- @agg_0 = sum (x / y) : { A(x, y) }."
+    )]
+    fn an_assignment_nothing_evaluates_leaves_its_test_behind(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        let mut rule = parse_rule(rule);
+        substitute_rule(&mut rule).expect("substitutes");
+        assert_eq!(rule.to_string(), expected);
     }
 
     /// A variable equated to an aggregate's variable is replaced by it, as

@@ -1,0 +1,48 @@
+// ============================================================================
+// Suite   : partial_unread
+// Feature : a binding that applies a partial function outside its domain
+//           derives no row, whether or not anything reads the bound
+//           variable
+// Covers  : a quotient, a `to_number` and a chain of two bindings that
+//           nothing reads; one that only one of two heads reads, and only
+//           one alternative of a disjunction; one read only inside an
+//           aggregate's braces; one bound inside the braces and unread
+//           there; a total binding nothing reads, which drops no row
+// ============================================================================
+
+.decl W(x: symbol, v: int32)
+.input W(IO="file", filename="W.csv", delimiter=",")
+
+.decl Out(x: symbol)
+Out(x) :- W(x, v), n = 10 / v.
+.output Out
+
+.decl Parsed(x: symbol)
+Parsed(x) :- W(x, _), n = to_number(x).
+.output Parsed
+
+.decl Chain(x: symbol)
+Chain(x) :- W(x, v), n = 10 % v, m = n band 1.
+.output Chain
+
+.decl First(x: symbol)
+.decl Second(n: int32)
+First(x), Second(n) :- W(x, v), n = 10 / v.
+.output First
+.output Second
+
+.decl Either(x: symbol)
+Either(x) :- W(x, v), n = 10 / v, (n > 100 ; v >= 0).
+.output Either
+
+.decl Above(x: symbol, c: int32)
+Above(x, c) :- W(x, v), n = 10 / v, c = count : { W(_, u), u > n }.
+.output Above
+
+.decl Dividing(x: symbol, c: int32)
+Dividing(x, c) :- W(x, _), c = count : { W(x, v), q = 10 / v }.
+.output Dividing
+
+.decl Total(x: symbol)
+Total(x) :- W(x, v), n = v band 1.
+.output Total

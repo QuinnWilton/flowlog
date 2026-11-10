@@ -254,6 +254,22 @@ impl Factor {
         }
     }
 
+    /// Returns `true` if the factor applies a partial function anywhere
+    /// inside it ([`Arithmetic::is_partial`]). An aggregate is none: rule
+    /// lowering hoists it into a binding of its own.
+    fn is_partial(&self) -> bool {
+        match self {
+            Self::Var(_) | Self::Const(_) | Self::Placeholder | Self::Aggregate(_) => false,
+            Self::FnCall(fc) => fc.args().iter().any(Arithmetic::is_partial),
+            Self::Builtin(bc) => {
+                bc.op().is_partial() || bc.args().iter().any(Arithmetic::is_partial)
+            }
+            Self::Cast(c) => c.inner().is_partial(),
+            Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.is_partial(),
+            Self::Tuple(fields) => fields.iter().any(Arithmetic::is_partial),
+        }
+    }
+
     /// Variables in order of appearance, including repeated occurrences.
     /// An aggregate contributes none: its variables belong to its own body,
     /// which rule lowering separates from the rule.
@@ -614,6 +630,19 @@ impl Arithmetic {
     #[must_use]
     pub fn is_const(&self) -> bool {
         self.rest.is_empty() && self.init.is_const()
+    }
+
+    /// Returns `true` if the expression applies a partial function
+    /// anywhere inside it ([`ArithmeticOperator::is_partial`],
+    /// [`BuiltinOperator::is_partial`](super::BuiltinOperator::is_partial)),
+    /// so that it may have no value for a binding of its variables.
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        self.init.is_partial()
+            || self
+                .rest
+                .iter()
+                .any(|(op, factor)| op.is_partial() || factor.is_partial())
     }
 
     /// Returns `true` for a single variable with no operators.
