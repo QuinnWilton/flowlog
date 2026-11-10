@@ -95,7 +95,8 @@ where
     })
 }
 
-/// Converts settled weights back into output rows with `diff::Static`.
+/// Converts settled weights back into output rows with `diff::Static`; a
+/// weight with no answer ([`Semiring::finish`]) has no row.
 pub(in crate::operators) fn lower<'scope, T, K, S, O>(
     collection: VecCollection<'scope, T, K, S>,
     name: &str,
@@ -108,6 +109,8 @@ where
     O: Data,
 {
     flowlog_map(collection, name, move |key, time, accumulated| {
-        std::iter::once((merge(key, accumulated.finish()), time, diff::Static))
+        accumulated
+            .finish()
+            .map(|answer| (merge(key, answer), time, diff::Static))
     })
 }

@@ -77,22 +77,24 @@ impl ArithmeticOperator {
     }
 
     /// Returns `true` if the operator may have no value for some
-    /// operands: an integer `/` or `%` by zero. A rule derives no row
-    /// from a binding that applies one there. Float operands are IEEE's
-    /// and always have a value, which only the types can tell, so this
-    /// errs on the side of `true`.
+    /// operands: an integer result that leaves its type, or an integer
+    /// `/` or `%` by zero. A rule derives no row from a binding that
+    /// applies one there. Float operands are IEEE's and always have a
+    /// value, which only the types can tell, so this errs on the side of
+    /// `true`.
     #[must_use]
     pub fn is_partial(&self) -> bool {
         match self {
-            Self::Divide | Self::Modulo => true,
             Self::Plus
             | Self::Minus
             | Self::Multiply
+            | Self::Divide
+            | Self::Modulo
             | Self::Power
-            | Self::BitAnd
+            | Self::ShiftLeft => true,
+            Self::BitAnd
             | Self::BitOr
             | Self::BitXor
-            | Self::ShiftLeft
             | Self::ShiftRight
             | Self::ShiftRightUnsigned => false,
         }

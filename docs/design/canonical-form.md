@@ -146,7 +146,10 @@ alone, and the target is never a negated column, which no output may
 read.
 
 **Step 6, filter order.** `Phi` is a conjunction, so reordering it and
-removing a repeated conjunct changes nothing.
+removing a repeated conjunct changes nothing. A guard that is one side of
+a filter of `Phi_pos` goes: every `a` satisfying the filter defines both
+its sides. A filter of some `Phi_n` implies no such thing, since a side
+`a` does not define makes it hold of no `t`, and the negation holds.
 
 ## Lemma 4 (dropping a duplicate read)
 

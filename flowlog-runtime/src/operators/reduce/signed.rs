@@ -29,7 +29,9 @@ use crate::diff;
 /// through `merge`: the sum of their contributions, each entry counting
 /// once whatever its count, with the default answer, the accumulator's
 /// zero finished, retracted beside it for the keys `cancelled` names:
-/// every key, or the one given.
+/// every key, or the one given. A key whose contributions have no answer
+/// ([`Semiring::finish`]) has no row, and its default is retracted all
+/// the same.
 pub(in crate::operators) fn reduce<'scope, Tr, T, K, V, S, O>(
     arranged: Arranged<'scope, Tr>,
     name: &str,
@@ -56,7 +58,9 @@ where
                 for (value, _) in input {
                     accumulated.plus_equals(&contribute(value));
                 }
-                output.push((accumulated.finish(), 1));
+                if let Some(answer) = accumulated.finish() {
+                    output.push((answer, 1));
+                }
                 // For default z, the group's default contributes (z, +1). The
                 // desired reduced state and their combined result are:
                 //
@@ -64,6 +68,7 @@ where
                 //   empty         {}                     {(z, +1)}
                 //   answer v      {(v, +1), (z, -1)}      {(v, +1)}
                 //   answer z      {(z, +1), (z, -1)}      {(z, +1)}
+                //   no answer     {(z, -1)}              {}
                 //
                 // For 5 -> 6, the unchanged (z, -1) cancels inside reduce;
                 // only (5, -1) and (6, +1) are emitted. When input empties,
@@ -72,8 +77,9 @@ where
                 // exactly one copy of z in the combined set.
                 if let Some(cancelled_key) = &cancelled
                     && cancelled_key.as_ref().is_none_or(|cancelled| key == cancelled)
+                    && let Some(default) = S::zero().finish()
                 {
-                    output.push((S::zero().finish(), -1));
+                    output.push((default, -1));
                 }
             },
             push,

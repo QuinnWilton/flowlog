@@ -22,9 +22,9 @@ pub(super) fn eval_arith(op: &ArithmeticOperator, a: &Constant, b: &Constant) ->
     }
     // Fold only where the value is the one the runtime's `arith` computes,
     // so a folded value never diverges from it: integers use `checked_*`
-    // (overflow and divide/modulo-by-zero yield `None`, leaving `arith` to
-    // wrap, or the step's domain guard to drop the row), floats use raw
-    // `f32`/`f64` (inf/NaN on divide-by-zero).
+    // (overflow and divide/modulo-by-zero yield `None`, leaving the step's
+    // domain guard to drop the row), floats use raw `f32`/`f64` (inf/NaN
+    // on divide-by-zero).
     //
     // The shifts and `^` are not folded. Their count masking and exponent
     // rules are owned by `flowlog_runtime::arith`, and this crate cannot

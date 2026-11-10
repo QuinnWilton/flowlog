@@ -37,9 +37,18 @@ use crate::intern::resolve;
 /// integer, so that the narrower columns cannot wrap the running total
 /// and the sum stays exact whatever order the rows arrive in, and `f64`
 /// for a float.
+///
+/// [`Scalar::Total`] is the type a `sum` or a `count` adds the column
+/// in. An integer's is wider than the column, so the total is the exact
+/// sum of the rows in whatever order they arrive, and whether it fits
+/// the column is decided once, of the whole ([`Scalar::of_total`]): a
+/// sum that passes the column's bounds on the way and comes back has its
+/// value. A float's is the float.
 pub trait Scalar: ExchangeData + Copy + Ord + Add<Output = Self> {
     /// The type a mean's running sum is held in.
     type Wide: Scalar;
+    /// The type a sum's running total is held in.
+    type Total: ExchangeData + Copy + Ord;
 
     /// Identity of [`MaxAccumulator`], and the smallest value of the column
     /// type.
@@ -55,15 +64,28 @@ pub trait Scalar: ExchangeData + Copy + Ord + Add<Output = Self> {
     /// The value at the mean's summing width.
     fn widen(self) -> Self::Wide;
 
+    /// The value as a running total.
+    fn total(self) -> Self::Total;
+
+    /// The sum of two running totals.
+    fn add_totals(a: Self::Total, b: Self::Total) -> Self::Total;
+
+    /// The total as a value of the column, or `None` for an integer total
+    /// outside the column's type: a sum that leaves its type has no
+    /// value.
+    fn of_total(total: Self::Total) -> Option<Self>;
+
     /// The value as a float, the width a mean divides at.
     fn to_f64(self) -> OrderedFloat<f64>;
 }
 
-/// One [`Scalar`] impl per integer column type, summing means in `$wide`.
+/// One [`Scalar`] impl per integer column type, summing means in `$wide`
+/// and sums in `$total`.
 macro_rules! int_scalar {
-    ($ty:ty, $wide:ty) => {
+    ($ty:ty, $wide:ty, $total:ty) => {
         impl Scalar for $ty {
             type Wide = $wide;
+            type Total = $total;
 
             const MIN: Self = <$ty>::MIN;
             const MAX: Self = <$ty>::MAX;
@@ -76,6 +98,24 @@ macro_rules! int_scalar {
             }
 
             #[inline]
+            fn total(self) -> $total {
+                <$total>::from(self)
+            }
+
+            #[inline]
+            fn add_totals(a: $total, b: $total) -> $total {
+                // A total at the wide type's bound is far outside the
+                // column's, and stays so: it takes more rows than a group
+                // can hold to bring it back.
+                a.saturating_add(b)
+            }
+
+            #[inline]
+            fn of_total(total: $total) -> Option<Self> {
+                <$ty>::try_from(total).ok()
+            }
+
+            #[inline]
             fn to_f64(self) -> OrderedFloat<f64> {
                 OrderedFloat(self as f64)
             }
@@ -83,14 +123,16 @@ macro_rules! int_scalar {
     };
 }
 
-int_scalar!(i8, i64);
-int_scalar!(i16, i64);
-int_scalar!(i32, i64);
-int_scalar!(i64, i64);
-int_scalar!(u8, u64);
-int_scalar!(u16, u64);
-int_scalar!(u32, u64);
-int_scalar!(u64, u64);
+// A total twice the column's width holds the sum of as many rows as the
+// column has values, which is every distinct row of a group and more.
+int_scalar!(i8, i64, i64);
+int_scalar!(i16, i64, i64);
+int_scalar!(i32, i64, i64);
+int_scalar!(i64, i64, i128);
+int_scalar!(u8, u64, u64);
+int_scalar!(u16, u64, u64);
+int_scalar!(u32, u64, u64);
+int_scalar!(u64, u64, u128);
 
 /// One [`Scalar`] impl per float column type. `MIN` / `MAX` are the
 /// infinities rather than the finite bounds, so that `MinAccumulator` and
@@ -99,6 +141,7 @@ macro_rules! float_scalar {
     ($inner:ty) => {
         impl Scalar for OrderedFloat<$inner> {
             type Wide = OrderedFloat<f64>;
+            type Total = Self;
 
             const MIN: Self = OrderedFloat(<$inner>::NEG_INFINITY);
             const MAX: Self = OrderedFloat(<$inner>::INFINITY);
@@ -108,6 +151,21 @@ macro_rules! float_scalar {
             #[inline]
             fn widen(self) -> OrderedFloat<f64> {
                 self.to_f64()
+            }
+
+            #[inline]
+            fn total(self) -> Self {
+                self
+            }
+
+            #[inline]
+            fn add_totals(a: Self, b: Self) -> Self {
+                a + b
+            }
+
+            #[inline]
+            fn of_total(total: Self) -> Option<Self> {
+                Some(total)
             }
 
             #[inline]
@@ -158,14 +216,16 @@ pub trait Semiring: Monoid + 'static {
     /// mean is declared to answer.
     type Value: ExchangeData;
 
-    /// Unwraps the accumulated answer.
+    /// Unwraps the accumulated answer, or `None` when the accumulation
+    /// has none in `Value`: an integer sum or count that leaves its type.
+    /// The group then has no answer row.
     ///
     /// Never called on an empty accumulation, though each caller rules that
     /// out its own way: the threshold predicate drops what [`IsZero`] reports,
     /// `consolidate` drops it before a static loop's lattice leaves, and
     /// `reduce_abelian` does not invoke its logic for an empty group. Only
     /// [`MeanAccumulator`] and the text extremes have an empty state at all.
-    fn finish(self) -> Self::Value;
+    fn finish(self) -> Option<Self::Value>;
 
     /// Returns `true` if this accumulation supersedes `current` and must be
     /// re-emitted: a tightened bound for the extremes, any change at all for
@@ -232,8 +292,8 @@ macro_rules! value_semiring {
             type Value = V;
 
             #[inline]
-            fn finish(self) -> V {
-                self.value
+            fn finish(self) -> Option<V> {
+                Some(self.value)
             }
 
             #[inline]
@@ -261,14 +321,66 @@ value_semiring!(
     |new, current| new > current
 );
 
-value_semiring!(
-    SumAccumulator,
-    "Running total, identity `V::ZERO`. Also backs `count`, whose rows each \
-     contribute one.",
-    V::ZERO,
-    |a, b| a + b,
-    |new, current| new != current
-);
+// =============================================================================
+// SumAccumulator
+// =============================================================================
+
+/// Running total, identity `V::ZERO`, held at [`Scalar::Total`]. Also
+/// backs `count`, whose rows each contribute one.
+///
+/// A total can equal the numeric identity, a sum of zero. `is_zero` stays
+/// `false` so Differential Dataflow does not mistake that valid result
+/// for an absent record and discard it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct SumAccumulator<V: Scalar> {
+    total: V::Total,
+}
+
+impl<V: Scalar> IsZero for SumAccumulator<V> {
+    #[inline]
+    fn is_zero(&self) -> bool {
+        false
+    }
+}
+
+impl<V: Scalar> Semigroup for SumAccumulator<V> {
+    #[inline]
+    fn plus_equals(&mut self, rhs: &Self) {
+        self.total = V::add_totals(self.total, rhs.total);
+    }
+}
+
+impl<V: Scalar> Monoid for SumAccumulator<V> {
+    #[inline]
+    fn zero() -> Self {
+        Self::lift(V::ZERO)
+    }
+}
+
+impl<V: Scalar> SumAccumulator<V> {
+    /// One row's contribution.
+    #[inline]
+    pub(super) fn lift(value: V) -> Self {
+        Self {
+            total: value.total(),
+        }
+    }
+}
+
+impl<V: Scalar> Semiring for SumAccumulator<V> {
+    type Value = V;
+
+    #[inline]
+    fn finish(self) -> Option<V> {
+        V::of_total(self.total)
+    }
+
+    #[inline]
+    fn supersedes(&self, current: &Self) -> bool {
+        self.total != current.total
+    }
+}
 
 // =============================================================================
 // MeanAccumulator
@@ -332,13 +444,13 @@ impl<V: Scalar, F: Float> Semiring for MeanAccumulator<V, F> {
     type Value = F;
 
     #[inline]
-    fn finish(self) -> F {
+    fn finish(self) -> Option<F> {
         // Unreachable per `Semiring::finish`, but an identity beats dividing
         // by zero if a future caller forgets to filter.
         if self.count == 0 {
-            return F::ZERO;
+            return Some(F::ZERO);
         }
-        F::from_f64(self.sum.to_f64() / self.count as f64)
+        Some(F::from_f64(self.sum.to_f64() / self.count as f64))
     }
 
     #[inline]
@@ -429,13 +541,10 @@ macro_rules! text_semiring {
         impl<V: Text> Semiring for $name<V> {
             type Value = V;
 
-            /// # Panics
-            ///
-            /// Panics on the empty accumulation, which no caller finishes.
+            /// `None` on the empty accumulation, which no caller finishes.
             #[inline]
-            fn finish(self) -> V {
+            fn finish(self) -> Option<V> {
                 self.value
-                    .expect("an extreme answers only a group with a row, so it is never empty")
             }
 
             #[inline]
@@ -487,7 +596,7 @@ mod tests {
     #[case(vec![7i64], 7)]
     fn min_accumulates_to_the_smallest(#[case] values: Vec<i64>, #[case] expected: i64) {
         let parts = values.into_iter().map(MinAccumulator::lift);
-        assert_eq!(accumulate(parts).finish(), expected);
+        assert_eq!(accumulate(parts).finish(), Some(expected));
     }
 
     #[rstest]
@@ -495,7 +604,7 @@ mod tests {
     #[case(vec![-5i64, 5], 5)]
     fn max_accumulates_to_the_largest(#[case] values: Vec<i64>, #[case] expected: i64) {
         let parts = values.into_iter().map(MaxAccumulator::lift);
-        assert_eq!(accumulate(parts).finish(), expected);
+        assert_eq!(accumulate(parts).finish(), Some(expected));
     }
 
     /// The text extremes keep the least and the greatest text, whatever
@@ -505,7 +614,10 @@ mod tests {
         let texts = || ["pear", "apple", "fig"].map(String::from);
         let least = accumulate(texts().map(TextMinAccumulator::lift)).finish();
         let greatest = accumulate(texts().map(TextMaxAccumulator::lift)).finish();
-        assert_eq!((least.as_str(), greatest.as_str()), ("apple", "pear"));
+        assert_eq!(
+            (least.as_deref(), greatest.as_deref()),
+            (Some("apple"), Some("pear"))
+        );
     }
 
     /// An interned extreme compares the text, not the key, which orders by
@@ -521,27 +633,68 @@ mod tests {
         let least = accumulate([zebra, apple].map(TextMinAccumulator::lift)).finish();
         let greatest = accumulate([zebra, apple].map(TextMaxAccumulator::lift)).finish();
         assert_eq!(
-            (resolve(least), resolve(greatest)),
-            ("semiring-test-apple", "semiring-test-zebra")
+            (least.map(resolve), greatest.map(resolve)),
+            (Some("semiring-test-apple"), Some("semiring-test-zebra"))
         );
     }
 
     #[test]
     fn sum_accumulates_at_the_column_width() {
         let parts = [1i32, 2, 3].map(SumAccumulator::lift);
-        assert_eq!(accumulate(parts).finish(), 6);
+        assert_eq!(accumulate(parts).finish(), Some(6));
+    }
+
+    /// A sum is the exact sum of its rows, held to the column's type once:
+    /// one that leaves the type has no value, in either direction and
+    /// whatever order the rows come in, and one that passes a bound on
+    /// the way and comes back has its value.
+    // Cases: rows, sum.
+    #[rstest]
+    #[case::past_max(vec![i32::MAX, 1], None)]
+    #[case::past_min(vec![i32::MIN, -1], None)]
+    #[case::at_max(vec![i32::MAX - 1, 1], Some(i32::MAX))]
+    #[case::back_within(vec![i32::MAX, 1, -1], Some(i32::MAX))]
+    #[case::back_within_reordered(vec![-1, i32::MAX, 1], Some(i32::MAX))]
+    fn a_sum_outside_its_type_has_no_value(#[case] rows: Vec<i32>, #[case] expected: Option<i32>) {
+        let parts = rows.into_iter().map(SumAccumulator::lift);
+        assert_eq!(accumulate(parts).finish(), expected);
+    }
+
+    /// The widest columns total at twice their width, and a count is a sum
+    /// of ones in the type it answers.
+    #[test]
+    fn every_column_type_sums_exactly() {
+        let wide = [i64::MAX, i64::MAX, i64::MIN].map(SumAccumulator::lift);
+        assert_eq!(accumulate(wide).finish(), Some(i64::MAX - 1));
+        let unsigned = [u64::MAX, 1].map(SumAccumulator::lift);
+        assert_eq!(accumulate(unsigned).finish(), None);
+        let ones = std::iter::repeat_n(SumAccumulator::lift(1_u8), 256);
+        assert_eq!(accumulate(ones).finish(), None);
+        let ones = std::iter::repeat_n(SumAccumulator::lift(1_u8), 255);
+        assert_eq!(accumulate(ones).finish(), Some(255));
+        let floats = [f64::MAX, f64::MAX].map(|x| SumAccumulator::lift(OrderedFloat(x)));
+        assert_eq!(
+            accumulate(floats).finish(),
+            Some(OrderedFloat(f64::INFINITY))
+        );
     }
 
     /// An empty fold reports the identity itself, which the folds above
     /// show does not take part in a result.
     #[test]
     fn identities_are_neutral() {
-        assert_eq!(accumulate::<MinAccumulator<i32>>([]).finish(), i32::MAX);
-        assert_eq!(accumulate::<MaxAccumulator<i32>>([]).finish(), i32::MIN);
-        assert_eq!(accumulate::<SumAccumulator<i32>>([]).finish(), 0);
+        assert_eq!(
+            accumulate::<MinAccumulator<i32>>([]).finish(),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            accumulate::<MaxAccumulator<i32>>([]).finish(),
+            Some(i32::MIN)
+        );
+        assert_eq!(accumulate::<SumAccumulator<i32>>([]).finish(), Some(0));
         assert_eq!(
             accumulate::<MinAccumulator<OrderedFloat<f64>>>([]).finish(),
-            OrderedFloat(f64::INFINITY)
+            Some(OrderedFloat(f64::INFINITY))
         );
     }
 
@@ -550,7 +703,7 @@ mod tests {
     #[test]
     fn mean_sums_beyond_the_columns_range() {
         let parts = std::iter::repeat_n(Mean64::<i8>::lift(100), 200);
-        assert_eq!(accumulate(parts).finish(), 100.0);
+        assert_eq!(accumulate(parts).finish(), Some(OrderedFloat(100.0)));
     }
 
     /// A mean divides as a float, with no truncation, and answers at the
@@ -560,9 +713,12 @@ mod tests {
     #[case(vec![1, 2], 1.5)]
     fn mean_divides_sum_by_count(#[case] values: Vec<i32>, #[case] expected: f64) {
         let wide = values.iter().copied().map(Mean64::<i32>::lift);
-        assert_eq!(accumulate(wide).finish(), expected);
+        assert_eq!(accumulate(wide).finish(), Some(OrderedFloat(expected)));
         let narrow = values.iter().copied().map(Mean32::<i32>::lift);
-        assert_eq!(accumulate(narrow).finish(), expected as f32);
+        assert_eq!(
+            accumulate(narrow).finish(),
+            Some(OrderedFloat(expected as f32))
+        );
     }
 
     /// A float column sums at `f64`, whatever its own width.
@@ -577,7 +733,7 @@ mod tests {
             .map(|value| f64::from(*value))
             .sum::<f64>()
             / 3.0;
-        assert_eq!(narrow, OrderedFloat(exact as f32));
+        assert_eq!(narrow, Some(OrderedFloat(exact as f32)));
     }
 
     /// Only `MeanAccumulator` and the text extremes report a zero, and

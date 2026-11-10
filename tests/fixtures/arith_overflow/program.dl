@@ -1,0 +1,94 @@
+// ============================================================================
+// Suite   : arith_overflow
+// Feature : integer arithmetic whose result leaves its type has no value,
+//           so a rule derives no row from such a binding
+// Covers  : `+`, `-`, `*`, a negation, `MIN / -1` (and `MIN % -1`, which is
+//           0), `^` and `bshl` at int32; int64 and uint8 at their own
+//           widths; a head, a comparison and a binding nothing reads; a
+//           `sum` that leaves its type, one that passes its bound on the
+//           way and comes back, and a `count` past the type it answers in
+// ============================================================================
+
+.decl N(x: int32)
+.input N(IO="file", filename="N.csv", delimiter=",")
+
+.decl P(x: int32)
+.input P(IO="file", filename="P.csv", delimiter=",")
+
+.decl L(x: int64)
+.input L(IO="file", filename="L.csv", delimiter=",")
+
+.decl B(x: uint8)
+.input B(IO="file", filename="B.csv", delimiter=",")
+
+.decl T(x: int32)
+.input T(IO="file", filename="T.csv", delimiter=",")
+
+.decl Add(x: int32, y: int32)
+Add(x, x + 1) :- N(x).
+.output Add
+
+.decl Sub(x: int32, y: int32)
+Sub(x, x - 1) :- N(x).
+.output Sub
+
+.decl Mul(x: int32, y: int32)
+Mul(x, x * 2) :- N(x).
+.output Mul
+
+.decl Neg(x: int32, y: int32)
+Neg(x, 0 - x) :- N(x).
+.output Neg
+
+.decl Div(x: int32, y: int32)
+Div(x, x / (0 - 1)) :- N(x).
+.output Div
+
+.decl Rem(x: int32, y: int32)
+Rem(x, x % (0 - 1)) :- N(x).
+.output Rem
+
+.decl Shl(x: int32, y: int32)
+Shl(x, x bshl 1) :- N(x).
+.output Shl
+
+.decl Pow(x: int32, y: int32)
+Pow(x, x ^ 31) :- P(x).
+.output Pow
+
+.decl Wide(x: int64, y: int64)
+Wide(x, x + 1) :- L(x).
+.output Wide
+
+.decl ByteUp(x: uint8, y: uint8)
+ByteUp(x, x + 1) :- B(x).
+.output ByteUp
+
+.decl ByteDown(x: uint8, y: uint8)
+ByteDown(x, x - 1) :- B(x).
+.output ByteDown
+
+.decl Compared(x: int32)
+Compared(x) :- N(x), x + 1 > 0.
+.output Compared
+
+.decl Unread(x: int32)
+Unread(x) :- N(x), y = x + 1.
+.output Unread
+
+// The rows sum to 1073741827 through 2147483647 on the way in some orders.
+.decl Total(s: int32)
+Total(s) :- s = sum x : { N(x) }.
+.output Total
+
+.decl Positive(s: int32)
+Positive(s) :- s = sum x : { N(x), x > 0 }.
+.output Positive
+
+.decl Counted(c: int8)
+Counted(c) :- c = count : { T(x) }.
+.output Counted
+
+.decl CountedBelow(c: int8)
+CountedBelow(c) :- c = count : { T(x), x < 100 }.
+.output CountedBelow

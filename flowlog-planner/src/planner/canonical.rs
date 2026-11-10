@@ -1297,10 +1297,24 @@ impl CanonicalForm {
             .then_some((computed, column))
     }
 
-    /// Step 6: filters and guards sorted and distinct.
+    /// Step 6: filters and guards sorted and distinct. A guard that is one
+    /// side of a filter on the row goes: the filter holds only where both
+    /// its sides have a value. A filter naming a negated column is no such
+    /// filter: it holds of no row of the negated relation when a side has
+    /// no value, which lets the negation hold.
     fn with_sorted_filters(mut self) -> Self {
         self.filters.sort_unstable();
         self.filters.dedup();
+        let filters = &self.filters;
+        self.guards.retain(|guard| {
+            !filters.iter().any(|filter| {
+                (filter.left() == guard || filter.right() == guard)
+                    && [filter.left(), filter.right()]
+                        .into_iter()
+                        .flat_map(ArithmeticPos::signatures)
+                        .all(|column| column.atom_signature().is_positive())
+            })
+        });
         self.guards.sort_unstable();
         self.guards.dedup();
         self
@@ -1755,7 +1769,8 @@ mod tests {
 
         assert_eq!(
             form.to_string(),
-            "atoms(a) not() eq() where() key() value((0.0 + 1) * 2, 0.0 + 1)"
+            "atoms(a) not() eq() where() key() value((0.0 + 1) * 2, 0.0 + 1) \
+             defined(0.0 + 1, (0.0 + 1) * 2)"
         );
     }
 

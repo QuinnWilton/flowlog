@@ -1,9 +1,12 @@
 //! Domain guards: the test a closure makes before it evaluates a partial
 //! function, so that a row outside the function's domain yields no row,
 //! rather than a panic or an invented value. The partial functions are
-//! integer `/` and `%`, undefined for a zero divisor (float division is
-//! IEEE's, defined everywhere), and the built-ins whose domains
-//! `flowlog_runtime::builtin` defines, `to_number` and `substr`.
+//! the integer operators whose result can leave their type, `+`, `-`,
+//! `*`, `^`, and `bshl`, with `/` and `%`, undefined for a zero divisor
+//! (float arithmetic is IEEE's, defined everywhere), as
+//! `flowlog_runtime::arith`'s `Checked` answers them, and the built-ins
+//! whose domains `flowlog_runtime::builtin` defines, `to_number` and
+//! `substr`.
 //!
 //! A partial function is a relation with no row for an input outside its
 //! domain, so a rule derives nothing from a binding that evaluates one
@@ -115,7 +118,9 @@ impl Codegen {
         Ok((!checks.is_empty()).then(|| quote! { #( #checks )&&* }))
     }
 
-    /// Appends the checks of `expr`'s factors and divisors to `checks`.
+    /// Appends the checks of `expr`'s factors and of its partial steps to
+    /// `checks`. A step's check reads the value of the steps before it,
+    /// which their own checks, appended first, have shown to exist.
     fn arithmetic_checks<F>(
         &mut self,
         expr: &ArithmeticArgument,
@@ -128,13 +133,13 @@ impl Codegen {
         F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
     {
         self.factor_checks(expr.init(), string_intern, types, resolve_var, checks)?;
-        for (op, factor) in expr.rest() {
+        for (step, (op, factor)) in expr.rest().iter().enumerate() {
             self.factor_checks(factor, string_intern, types, resolve_var, checks)?;
-            if !matches!(op, ArithmeticOperator::Divide | ArithmeticOperator::Modulo) {
+            let Some(checked) = checked_function(op) else {
                 continue;
-            }
-            // Every factor of an expression has its type, so the divisor's
-            // is the expression's.
+            };
+            // Every factor of an expression has its type, so each
+            // step's operands have the expression's.
             if !self.infer_expr_type(expr, types.0, types.1)?.is_integer() {
                 continue;
             }
@@ -142,15 +147,31 @@ impl Codegen {
                 FactorArgument::Const(c) => c.text().parse::<i128>().ok(),
                 _ => None,
             };
-            let check = match literal {
-                Some(0) => quote! { false },
-                Some(_) => continue,
-                None => {
-                    let divisor = self.factor_to_token(factor, string_intern, resolve_var)?;
-                    quote! { #divisor != 0 }
+            let divides = matches!(op, ArithmeticOperator::Divide | ArithmeticOperator::Modulo);
+            match (divides, literal) {
+                (true, Some(0)) => {
+                    checks.push(quote! { false });
+                    continue;
                 }
+                // Only `MIN / -1` leaves the type under a nonzero
+                // divisor, and no remainder does.
+                (true, Some(divisor)) if divisor != -1 || *op == ArithmeticOperator::Modulo => {
+                    continue;
+                }
+                (true, None) if *op == ArithmeticOperator::Modulo => {
+                    let divisor = self.factor_to_token(factor, string_intern, resolve_var)?;
+                    checks.push(quote! { #divisor != 0 });
+                    continue;
+                }
+                (true | false, _) => {}
+            }
+            let before = ArithmeticArgument {
+                init: expr.init().clone(),
+                rest: expr.rest()[..step].to_vec(),
             };
-            checks.push(check);
+            let lhs = self.arithmetic_to_argument(&before, string_intern, resolve_var)?;
+            let rhs = self.factor_to_argument(factor, string_intern, resolve_var)?;
+            checks.push(quote! { ::flowlog_runtime::arith::#checked(#lhs, #rhs).is_some() });
         }
         Ok(())
     }
@@ -239,6 +260,26 @@ impl Codegen {
     }
 }
 
+/// Returns the name of `flowlog_runtime::arith`'s function answering
+/// whether `op` has a value on integers, or `None` for a total operator.
+fn checked_function(op: &ArithmeticOperator) -> Option<Ident> {
+    let name = match op {
+        ArithmeticOperator::Plus => "checked_add",
+        ArithmeticOperator::Minus => "checked_sub",
+        ArithmeticOperator::Multiply => "checked_mul",
+        ArithmeticOperator::Divide => "checked_div",
+        ArithmeticOperator::Modulo => "checked_rem",
+        ArithmeticOperator::Power => "checked_pow",
+        ArithmeticOperator::ShiftLeft => "checked_bshl",
+        ArithmeticOperator::BitAnd
+        | ArithmeticOperator::BitOr
+        | ArithmeticOperator::BitXor
+        | ArithmeticOperator::ShiftRight
+        | ArithmeticOperator::ShiftRightUnsigned => return None,
+    };
+    Some(Ident::new(name, proc_macro2::Span::call_site()))
+}
+
 /// Returns both sides of every comparison in `compares`, the expressions
 /// a step evaluates to filter.
 pub(crate) fn compare_operands(
@@ -313,41 +354,99 @@ mod tests {
         Some(guard.to_string())
     }
 
-    // Cases: operator.
+    /// A quotient is tested whole, as a zero divisor and `MIN / -1` both
+    /// leave it without a value; a remainder only lacks one for a zero
+    /// divisor.
+    // Cases: operator, guard.
     #[rstest]
-    #[case::divide(ArithmeticOperator::Divide)]
-    #[case::modulo(ArithmeticOperator::Modulo)]
-    fn an_integer_divisor_is_tested_for_zero(#[case] op: ArithmeticOperator) {
+    #[case::divide(
+        ArithmeticOperator::Divide,
+        quote! { ::flowlog_runtime::arith::checked_div(v.0, v.1).is_some() }
+    )]
+    #[case::modulo(ArithmeticOperator::Modulo, quote! { v.1 != 0 })]
+    fn an_integer_division_is_tested(#[case] op: ArithmeticOperator, #[case] guard: TokenStream) {
         let quotient = expr(value(0), vec![(op, value(1))]);
-        assert_eq!(guard_of(&[quotient]), tokens(quote! { v.1 != 0 }));
+        assert_eq!(guard_of(&[quotient]), tokens(guard));
     }
 
-    /// A literal divisor is decided here: a nonzero one needs no test, and
-    /// zero is never a divisor.
-    // Cases: divisor, guard.
+    /// Each integer operator whose result can leave the type is tested
+    /// by the runtime's function for it.
+    // Cases: operator, function.
     #[rstest]
-    #[case::nonzero("2", None)]
-    #[case::negative("-1", None)]
-    #[case::zero("0", tokens(quote! { false }))]
+    #[case::plus(ArithmeticOperator::Plus, "checked_add")]
+    #[case::minus(ArithmeticOperator::Minus, "checked_sub")]
+    #[case::multiply(ArithmeticOperator::Multiply, "checked_mul")]
+    #[case::power(ArithmeticOperator::Power, "checked_pow")]
+    #[case::shift_left(ArithmeticOperator::ShiftLeft, "checked_bshl")]
+    fn an_integer_operator_that_can_overflow_is_tested(
+        #[case] op: ArithmeticOperator,
+        #[case] function: &str,
+    ) {
+        let function = Ident::new(function, proc_macro2::Span::call_site());
+        let overflowing = expr(value(0), vec![(op, literal(DataType::Int32, "1"))]);
+        assert_eq!(
+            guard_of(&[overflowing]),
+            tokens(quote! { ::flowlog_runtime::arith::#function(v.0, 1i32).is_some() })
+        );
+    }
+
+    /// A step is tested on the value of the steps before it, after their
+    /// own tests, so `&&` never reads a value that does not exist.
+    #[test]
+    fn a_later_step_is_tested_on_the_steps_before_it() {
+        let chain = expr(
+            value(0),
+            vec![
+                (ArithmeticOperator::Plus, value(1)),
+                (ArithmeticOperator::Multiply, value(2)),
+            ],
+        );
+        assert_eq!(
+            guard_of(&[chain]),
+            tokens(quote! {
+                ::flowlog_runtime::arith::checked_add(v.0, v.1).is_some()
+                    && ::flowlog_runtime::arith::checked_mul(
+                        ::flowlog_runtime::arith::add(v.0, v.1),
+                        v.2
+                    )
+                    .is_some()
+            })
+        );
+    }
+
+    /// A literal divisor is decided here: zero is never a divisor, `-1`
+    /// leaves `MIN` without a quotient, though not without a remainder,
+    /// and any other needs no test.
+    // Cases: operator, divisor, guard.
+    #[rstest]
+    #[case::nonzero(ArithmeticOperator::Divide, "2", None)]
+    #[case::negative(ArithmeticOperator::Divide, "-2", None)]
+    #[case::minus_one(
+        ArithmeticOperator::Divide,
+        "-1",
+        tokens(quote! { ::flowlog_runtime::arith::checked_div(v.0, -1i32).is_some() })
+    )]
+    #[case::remainder_by_minus_one(ArithmeticOperator::Modulo, "-1", None)]
+    #[case::zero(ArithmeticOperator::Divide, "0", tokens(quote! { false }))]
+    #[case::remainder_by_zero(ArithmeticOperator::Modulo, "0", tokens(quote! { false }))]
     fn a_literal_divisor_is_decided_when_generating(
+        #[case] op: ArithmeticOperator,
         #[case] divisor: &str,
         #[case] guard: Option<String>,
     ) {
-        let quotient = expr(
-            value(0),
-            vec![(
-                ArithmeticOperator::Divide,
-                literal(DataType::Int32, divisor),
-            )],
-        );
+        let quotient = expr(value(0), vec![(op, literal(DataType::Int32, divisor))]);
         assert_eq!(guard_of(&[quotient]), guard);
     }
 
-    /// IEEE division is defined for a zero divisor.
-    #[test]
-    fn a_float_divisor_is_not_tested() {
-        let quotient = expr(value(4), vec![(ArithmeticOperator::Divide, value(4))]);
-        assert_eq!(guard_of(&[quotient]), None);
+    /// IEEE arithmetic has a value everywhere, a zero divisor included.
+    // Cases: operator.
+    #[rstest]
+    #[case::divide(ArithmeticOperator::Divide)]
+    #[case::plus(ArithmeticOperator::Plus)]
+    #[case::power(ArithmeticOperator::Power)]
+    fn float_arithmetic_is_not_tested(#[case] op: ArithmeticOperator) {
+        let computed = expr(value(4), vec![(op, value(4))]);
+        assert_eq!(guard_of(&[computed]), None);
     }
 
     /// A divisor that divides is tested after its own divisor, so `&&`
@@ -364,25 +463,30 @@ mod tests {
         );
         assert_eq!(
             guard_of(&[quotient]),
-            tokens(quote! { v.2 != 0 && ::flowlog_runtime::arith::div(v.1, v.2) != 0 })
+            tokens(quote! {
+                ::flowlog_runtime::arith::checked_div(v.1, v.2).is_some()
+                    && ::flowlog_runtime::arith::checked_div(
+                        v.0,
+                        ::flowlog_runtime::arith::div(v.1, v.2)
+                    )
+                    .is_some()
+            })
         );
     }
 
     #[test]
     fn a_check_two_expressions_need_is_made_once() {
-        let quotient = expr(value(0), vec![(ArithmeticOperator::Divide, value(1))]);
-        let remainder = expr(value(2), vec![(ArithmeticOperator::Modulo, value(1))]);
-        assert_eq!(
-            guard_of(&[quotient, remainder]),
-            tokens(quote! { v.1 != 0 })
-        );
+        let one = expr(value(0), vec![(ArithmeticOperator::Modulo, value(1))]);
+        let other = expr(value(2), vec![(ArithmeticOperator::Modulo, value(1))]);
+        assert_eq!(guard_of(&[one, other]), tokens(quote! { v.1 != 0 }));
     }
 
     #[test]
     fn total_expressions_need_no_guard() {
-        let sum = expr(value(0), vec![(ArithmeticOperator::Plus, value(1))]);
+        let bits = expr(value(0), vec![(ArithmeticOperator::BitAnd, value(1))]);
+        let shifted = expr(value(0), vec![(ArithmeticOperator::ShiftRight, value(1))]);
         let length = expr(builtin(BuiltinOperator::Strlen, vec![value(3)]), Vec::new());
-        assert_eq!(guard_of(&[sum, length]), None);
+        assert_eq!(guard_of(&[bits, shifted, length]), None);
     }
 
     // Cases: argument, guard.
@@ -443,7 +547,11 @@ mod tests {
             guard_of(&[quotient]),
             tokens(quote! {
                 ::flowlog_runtime::builtin::to_number_defined(v.3.clone().as_str())
-                    && v.3.clone().as_str().parse::<i32>().unwrap_or(0) != 0
+                    && ::flowlog_runtime::arith::checked_div(
+                        v.0,
+                        v.3.clone().as_str().parse::<i32>().unwrap_or(0)
+                    )
+                    .is_some()
             })
         );
     }

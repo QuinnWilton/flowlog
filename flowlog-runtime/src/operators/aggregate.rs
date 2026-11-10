@@ -252,23 +252,26 @@ where
     // The default of each group, and the keys the answers cancel a
     // default for: `None` for every key, as every match's key is a
     // group's.
-    let (defaults, cancelled) = match (groups, defined_on_empty) {
-        (Groups::None, _) | (_, false) => (None, None),
-        (Groups::Key(key), true) => {
+    // A reduction defined on empty answers its zero, which is in its
+    // type: the zero of a sum or a count.
+    let zero = S::zero().finish().filter(|_| defined_on_empty);
+    let (defaults, cancelled) = match (groups, zero) {
+        (Groups::None, _) | (_, None) => (None, None),
+        (Groups::Key(key), Some(zero)) => {
             // Minimum time makes the default visible at every later
             // logical time. The iterator is consumed once on worker 0; a
             // recursive iteration does not construct a new source or
             // insert it again.
             let scope = matches.stream.scope();
             let default = (scope.index() == 0)
-                .then(|| (merge(key.clone(), S::zero().finish()), T::minimum(), 1))
+                .then(|| (merge(key.clone(), zero), T::minimum(), 1))
                 .into_iter()
                 .to_stream(scope)
                 .as_collection();
             (Some(default), Some(Some(key)))
         }
-        (Groups::Arranged(groups), true) => (
-            Some(defaults(groups, name, S::zero().finish(), merge.clone())),
+        (Groups::Arranged(groups), Some(zero)) => (
+            Some(defaults(groups, name, zero, merge.clone())),
             Some(None),
         ),
     };

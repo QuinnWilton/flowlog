@@ -109,6 +109,13 @@ no value, so the rule derives nothing for that binding. `mean` answers a
 float whatever its target's type, `float64` unless a use of it fixes the
 width; the others answer in the target's.
 
+An integer `sum` is the exact sum of its matches, held to the type it
+answers in once, as a whole: one outside that type has no value, as
+integer arithmetic that leaves its type has none, and one that passes a
+bound on the way and comes back has its value, in whatever order the
+matches arrive. A `count` is a sum of ones, so a `count` answered in a
+type too narrow for it has no value either.
+
 Aggregate expressions are stratified: every relation inside the braces must
 be complete before the rule runs, as for negation. The rule itself may be
 recursive, so long as its aggregates read only relations of earlier strata:

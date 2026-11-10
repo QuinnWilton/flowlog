@@ -166,7 +166,7 @@ impl Codegen {
 
     /// Returns a factor as a whole function argument: a group's expression
     /// and a cast bare, any other factor as [`Self::factor_to_token`] does.
-    fn factor_to_argument<F>(
+    pub(crate) fn factor_to_argument<F>(
         &mut self,
         factor: &FactorArgument,
         string_intern: bool,

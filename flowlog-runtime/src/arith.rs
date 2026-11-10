@@ -4,20 +4,26 @@
 //! `bor`, and `bxor`, which Rust's infix form already gets right, are
 //! emitted inline.
 //!
-//! Integer `+`, `-`, `*`, `/`, and `%` wrap on overflow whatever the
-//! build: `/` and `%` truncate toward zero, `MIN / -1` wraps to `MIN` and
-//! `MIN % -1` is `0`, and a zero divisor has no quotient: generated code
-//! tests the divisor first, so a rule has no row where it would divide by
-//! zero, and `div` and `rem` called with one panic. Float arithmetic is
-//! IEEE, a zero divisor included.
+//! Integer arithmetic is exact, and partial: `+`, `-`, `*`, `^`, and
+//! `bshl` have no value where the result would leave the operand type,
+//! `/` none for a zero divisor or for `MIN / -1`, and `%` none for a zero
+//! divisor (`MIN % -1` is `0`). [`Checked`] answers `None` there.
+//! Generated code tests an operation with it before evaluating, so a rule
+//! has no row for a binding whose arithmetic has no value. The plain
+//! functions are the ones it then evaluates with: where an operation has
+//! a value they answer it, and elsewhere they wrap, whatever the build,
+//! but for `div` and `rem`, which panic on a zero divisor. `/` and `%`
+//! truncate toward zero. Float arithmetic is IEEE and total, a zero
+//! divisor included.
 //!
-//! The shifts and `^` follow Souffle. A shift count is masked to the
-//! operand width (`1 bshl 64` is `1 bshl 0` on 64 bits) instead of
-//! overflowing. `bshr` extends the sign of a signed operand and `bshru`
-//! fills with zeros; on unsigned operands they agree. Integer `^` wraps on
-//! overflow, and under a negative exponent it truncates toward zero as
-//! Souffle's `pow` in `double` does: the result is `0` unless the base is
-//! `1` or `-1`. Float `^` is `powf`.
+//! The shifts and `^` follow Souffle but for that. A shift count is
+//! masked to the operand width (`1 bshl 64` is `1 bshl 0` on 64 bits).
+//! `bshl` has a value where shifting back gives the operand again, that
+//! is where `x * 2^count` fits the type; `bshr` extends the sign of a
+//! signed operand and `bshru` fills with zeros, both total; on unsigned
+//! operands they agree. Under a negative exponent integer `^` truncates
+//! toward zero as Souffle's `pow` in `double` does: the result is `0`
+//! unless the base is `1` or `-1`. Float `^` is `powf`.
 
 use ordered_float::OrderedFloat;
 
@@ -64,6 +70,33 @@ pub trait Arith: Copy {
 pub trait Pow: Copy {
     /// `self` raised to `exponent`.
     fn pow(self, exponent: Self) -> Self;
+}
+
+/// Numeric operand of the partial operators: each method is the
+/// operator's value, or `None` where it has none. A float always has
+/// one.
+pub trait Checked: Copy {
+    /// `self + rhs`, or `None` if the sum leaves the type.
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+    /// `self - rhs`, or `None` if the difference leaves the type.
+    fn checked_sub(self, rhs: Self) -> Option<Self>;
+    /// `self * rhs`, or `None` if the product leaves the type.
+    fn checked_mul(self, rhs: Self) -> Option<Self>;
+    /// `self / rhs`, or `None` for an integer `rhs` of zero or a quotient
+    /// that leaves the type, which is `MIN / -1` alone.
+    fn checked_div(self, rhs: Self) -> Option<Self>;
+    /// `self % rhs`, or `None` for an integer `rhs` of zero.
+    fn checked_rem(self, rhs: Self) -> Option<Self>;
+    /// `self ^ exponent`, or `None` if the power leaves the type.
+    fn checked_pow(self, exponent: Self) -> Option<Self>;
+}
+
+/// Integer operand of `bshl`, the one shift that can lose bits it was
+/// not asked to drop.
+pub trait CheckedShift: Shift {
+    /// `self bshl count`, or `None` if `self * 2^count`, the count masked
+    /// to the operand width, leaves the type.
+    fn checked_bshl(self, count: Self) -> Option<Self>;
 }
 
 macro_rules! unsigned_ops {
@@ -207,10 +240,131 @@ macro_rules! integer_arith {
     )*};
 }
 
+/// The [`Checked`] operators every integer type computes alike, and its
+/// [`CheckedShift`]; `checked_pow` is each signedness's own.
+macro_rules! integer_checked {
+    () => {
+        #[inline]
+        fn checked_add(self, rhs: Self) -> Option<Self> {
+            self.checked_add(rhs)
+        }
+        #[inline]
+        fn checked_sub(self, rhs: Self) -> Option<Self> {
+            self.checked_sub(rhs)
+        }
+        #[inline]
+        fn checked_mul(self, rhs: Self) -> Option<Self> {
+            self.checked_mul(rhs)
+        }
+        #[inline]
+        fn checked_div(self, rhs: Self) -> Option<Self> {
+            self.checked_div(rhs)
+        }
+        #[inline]
+        fn checked_rem(self, rhs: Self) -> Option<Self> {
+            // `MIN % -1` is `0`, though the quotient beside it has no
+            // value and Rust's `checked_rem` answers `None` for both.
+            (rhs != 0).then(|| self.wrapping_rem(rhs))
+        }
+    };
+}
+
+macro_rules! unsigned_checked {
+    ($($t:ty),*) => {$(
+        impl Checked for $t {
+            integer_checked!();
+
+            #[inline]
+            fn checked_pow(self, exponent: Self) -> Option<Self> {
+                match self {
+                    0 | 1 => Some(Pow::pow(self, exponent)),
+                    // Any other base grows with every multiplication, so
+                    // an exponent past `u32` has long left the type.
+                    _ => self.checked_pow(u32::try_from(exponent).ok()?),
+                }
+            }
+        }
+        impl CheckedShift for $t {
+            #[inline]
+            fn checked_bshl(self, count: Self) -> Option<Self> {
+                // A bit that left cannot come back, so the value is kept
+                // exactly when shifting back answers the operand.
+                let shifted = self.bshl(count);
+                (shifted.bshr(count) == self).then_some(shifted)
+            }
+        }
+    )*};
+}
+
+macro_rules! signed_checked {
+    ($($t:ty),*) => {$(
+        impl Checked for $t {
+            integer_checked!();
+
+            #[inline]
+            fn checked_pow(self, exponent: Self) -> Option<Self> {
+                match self {
+                    // The powers `pow` defines apart from multiplication:
+                    // those of a unit, and every negative exponent.
+                    -1..=1 => Some(Pow::pow(self, exponent)),
+                    _ if exponent < 0 => Some(0),
+                    // Any other base grows with every multiplication, so
+                    // an exponent past `u32` has long left the type.
+                    _ => self.checked_pow(u32::try_from(exponent).ok()?),
+                }
+            }
+        }
+        impl CheckedShift for $t {
+            #[inline]
+            fn checked_bshl(self, count: Self) -> Option<Self> {
+                // A bit that left cannot come back, so the value is kept
+                // exactly when shifting back, the sign extended, answers
+                // the operand.
+                let shifted = self.bshl(count);
+                (shifted.bshr(count) == self).then_some(shifted)
+            }
+        }
+    )*};
+}
+
+macro_rules! float_checked {
+    ($($t:ty),*) => {$(
+        impl Checked for OrderedFloat<$t> {
+            #[inline]
+            fn checked_add(self, rhs: Self) -> Option<Self> {
+                Some(Arith::add(self, rhs))
+            }
+            #[inline]
+            fn checked_sub(self, rhs: Self) -> Option<Self> {
+                Some(Arith::sub(self, rhs))
+            }
+            #[inline]
+            fn checked_mul(self, rhs: Self) -> Option<Self> {
+                Some(Arith::mul(self, rhs))
+            }
+            #[inline]
+            fn checked_div(self, rhs: Self) -> Option<Self> {
+                Some(Arith::div(self, rhs))
+            }
+            #[inline]
+            fn checked_rem(self, rhs: Self) -> Option<Self> {
+                Some(Arith::rem(self, rhs))
+            }
+            #[inline]
+            fn checked_pow(self, exponent: Self) -> Option<Self> {
+                Some(Pow::pow(self, exponent))
+            }
+        }
+    )*};
+}
+
 unsigned_ops!(u8, u16, u32, u64);
 signed_ops!(i8 => u8, i16 => u16, i32 => u32, i64 => u64);
 float_ops!(f32, f64);
 integer_arith!(u8, u16, u32, u64, i8, i16, i32, i64);
+unsigned_checked!(u8, u16, u32, u64);
+signed_checked!(i8, i16, i32, i64);
+float_checked!(f32, f64);
 
 /// `x + y`.
 #[inline]
@@ -248,6 +402,48 @@ pub fn div<T: Arith>(x: T, y: T) -> T {
 #[inline]
 pub fn rem<T: Arith>(x: T, y: T) -> T {
     x.rem(y)
+}
+
+/// `x + y`, or `None` where it has no value.
+#[inline]
+pub fn checked_add<T: Checked>(x: T, y: T) -> Option<T> {
+    x.checked_add(y)
+}
+
+/// `x - y`, or `None` where it has no value.
+#[inline]
+pub fn checked_sub<T: Checked>(x: T, y: T) -> Option<T> {
+    x.checked_sub(y)
+}
+
+/// `x * y`, or `None` where it has no value.
+#[inline]
+pub fn checked_mul<T: Checked>(x: T, y: T) -> Option<T> {
+    x.checked_mul(y)
+}
+
+/// `x / y`, or `None` where it has no value.
+#[inline]
+pub fn checked_div<T: Checked>(x: T, y: T) -> Option<T> {
+    x.checked_div(y)
+}
+
+/// `x % y`, or `None` where it has no value.
+#[inline]
+pub fn checked_rem<T: Checked>(x: T, y: T) -> Option<T> {
+    x.checked_rem(y)
+}
+
+/// `x ^ exponent`, or `None` where it has no value.
+#[inline]
+pub fn checked_pow<T: Checked>(x: T, exponent: T) -> Option<T> {
+    x.checked_pow(exponent)
+}
+
+/// `x bshl count`, or `None` where it has no value.
+#[inline]
+pub fn checked_bshl<T: CheckedShift>(x: T, count: T) -> Option<T> {
+    x.checked_bshl(count)
 }
 
 /// `x bshl count`.
@@ -377,8 +573,10 @@ mod tests {
         );
     }
 
-    /// Integer arithmetic wraps where it overflows, `/` and `%` at
-    /// `MIN / -1` included, rather than panicking with overflow checks on.
+    /// The plain functions wrap where an operation has no value, `/` and
+    /// `%` at `MIN / -1` included, rather than panic with overflow checks
+    /// on: generated code calls them only behind a test, and a missing
+    /// test must not abort an engine.
     // Cases: operation, x, y, expected.
     #[rstest]
     #[case::add(add::<i32> as fn(i32, i32) -> i32, i32::MAX, 1, i32::MIN)]
@@ -393,6 +591,123 @@ mod tests {
         #[case] expected: i32,
     ) {
         assert_eq!(operation(x, y), expected);
+    }
+
+    /// An operation whose result leaves the type has no value, at each
+    /// type's own width; one that stays has the value the plain function
+    /// answers.
+    // Cases: operation, x, y, value.
+    #[rstest]
+    #[case::add_past_max(checked_add::<i32> as fn(i32, i32) -> Option<i32>, i32::MAX, 1, None)]
+    #[case::add_at_max(checked_add::<i32> as fn(i32, i32) -> Option<i32>, i32::MAX - 1, 1, Some(i32::MAX))]
+    #[case::sub_past_min(checked_sub::<i32> as fn(i32, i32) -> Option<i32>, i32::MIN, 1, None)]
+    #[case::negation_of_min(checked_sub::<i32> as fn(i32, i32) -> Option<i32>, 0, i32::MIN, None)]
+    #[case::mul_past_max(checked_mul::<i32> as fn(i32, i32) -> Option<i32>, i32::MAX, 2, None)]
+    #[case::mul_to_min(checked_mul::<i32> as fn(i32, i32) -> Option<i32>, i32::MIN / 2, 2, Some(i32::MIN))]
+    #[case::div_min_by_minus_one(checked_div::<i32> as fn(i32, i32) -> Option<i32>, i32::MIN, -1, None)]
+    #[case::div_by_zero(checked_div::<i32> as fn(i32, i32) -> Option<i32>, 7, 0, None)]
+    #[case::div_truncates(checked_div::<i32> as fn(i32, i32) -> Option<i32>, -7, 2, Some(-3))]
+    #[case::rem_min_by_minus_one(checked_rem::<i32> as fn(i32, i32) -> Option<i32>, i32::MIN, -1, Some(0))]
+    #[case::rem_by_zero(checked_rem::<i32> as fn(i32, i32) -> Option<i32>, 7, 0, None)]
+    #[case::rem_keeps_the_dividends_sign(checked_rem::<i32> as fn(i32, i32) -> Option<i32>, -7, 2, Some(-1))]
+    fn checked_integer_arithmetic_has_no_value_outside_the_type(
+        #[case] operation: fn(i32, i32) -> Option<i32>,
+        #[case] x: i32,
+        #[case] y: i32,
+        #[case] expected: Option<i32>,
+    ) {
+        assert_eq!(operation(x, y), expected);
+    }
+
+    #[test]
+    fn each_integer_type_is_checked_at_its_own_width() {
+        assert_eq!(checked_add(255_u8, 1), None);
+        assert_eq!(checked_sub(0_u8, 1), None);
+        assert_eq!(checked_add(127_i8, 1), None);
+        assert_eq!(checked_add(i64::from(i32::MAX), 1), Some(2_147_483_648));
+        assert_eq!(checked_add(i64::MAX, 1), None);
+        assert_eq!(checked_mul(u64::MAX, 2), None);
+    }
+
+    /// A power has a value where every multiplication on the way stays
+    /// in the type; a unit's powers and a negative exponent's truncated
+    /// zero always do, as `pow` defines them.
+    // Cases: base, exponent, value.
+    #[rstest]
+    #[case::fits(2, 30, Some(1 << 30))]
+    #[case::past_max(2, 31, None)]
+    #[case::to_min(-2, 31, Some(i32::MIN))]
+    #[case::past_min(-2, 33, None)]
+    #[case::odd_base(3, 31, None)]
+    #[case::zero_exponent(7, 0, Some(1))]
+    #[case::zero_to_zero(0, 0, Some(1))]
+    #[case::zero_base(0, 5, Some(0))]
+    #[case::zero_base_negative_exponent(0, -1, Some(0))]
+    #[case::one(1, i32::MAX, Some(1))]
+    #[case::minus_one_odd(-1, i32::MAX, Some(-1))]
+    #[case::minus_one_negative_even(-1, -2, Some(1))]
+    #[case::negative_exponent(2, -1, Some(0))]
+    fn checked_pow_has_no_value_once_a_product_leaves_the_type(
+        #[case] x: i32,
+        #[case] exponent: i32,
+        #[case] expected: Option<i32>,
+    ) {
+        assert_eq!(checked_pow(x, exponent), expected);
+        if let Some(value) = expected {
+            assert_eq!(pow(x, exponent), value);
+        }
+    }
+
+    /// An exponent past the `u32` Rust's `checked_pow` takes is decided
+    /// without it: only `0` and the units have such a power.
+    #[test]
+    fn a_power_past_u32_has_a_value_for_zero_and_the_units_alone() {
+        assert_eq!(checked_pow(2_u64, 1 << 33), None);
+        assert_eq!(checked_pow(1_u64, u64::MAX), Some(1));
+        assert_eq!(checked_pow(0_u64, u64::MAX), Some(0));
+        assert_eq!(checked_pow(-1_i64, (1 << 33) + 1), Some(-1));
+        assert_eq!(checked_pow(-3_i64, (1 << 32) + 1), None);
+    }
+
+    /// `bshl` has a value where `x * 2^count` fits the type, the count
+    /// masked to the width first.
+    // Cases: x, count, value.
+    #[rstest]
+    #[case::fits(5, 1, Some(10))]
+    #[case::into_the_sign_bit(1 << 30, 1, None)]
+    #[case::negative_fits(-8, 1, Some(-16))]
+    #[case::minus_one_to_min(-1, 31, Some(i32::MIN))]
+    #[case::one_to_the_sign_bit(1, 31, None)]
+    #[case::masked_count(5, 33, Some(10))]
+    #[case::zero(0, 31, Some(0))]
+    fn checked_bshl_has_no_value_where_a_bit_is_lost(
+        #[case] x: i32,
+        #[case] count: i32,
+        #[case] expected: Option<i32>,
+    ) {
+        assert_eq!(checked_bshl(x, count), expected);
+    }
+
+    #[test]
+    fn checked_bshl_on_unsigned_operands_keeps_every_bit() {
+        assert_eq!(checked_bshl(0x80_u8, 1), None);
+        assert_eq!(checked_bshl(0x40_u8, 1), Some(0x80));
+    }
+
+    /// Float arithmetic is total: a zero divisor and an overflow have
+    /// IEEE's values.
+    #[test]
+    fn checked_float_arithmetic_always_has_a_value() {
+        let (one, zero) = (OrderedFloat(1.0_f64), OrderedFloat(0.0));
+        assert_eq!(checked_div(one, zero), Some(OrderedFloat(f64::INFINITY)));
+        assert_eq!(
+            checked_mul(OrderedFloat(f64::MAX), OrderedFloat(2.0)),
+            Some(OrderedFloat(f64::INFINITY))
+        );
+        assert_eq!(
+            checked_pow(OrderedFloat(2.0_f64), OrderedFloat(0.5)),
+            Some(OrderedFloat(2.0_f64.sqrt()))
+        );
     }
 
     #[test]

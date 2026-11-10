@@ -109,8 +109,8 @@ mod tests {
         }
     }
 
-    /// An expression that overflows its pinned width is left unfolded, for
-    /// the runtime's wrapping `arith` to compute.
+    /// An expression that overflows its pinned width is left unfolded: it
+    /// has no value, and the step evaluating it drops its row.
     #[test]
     fn overflowing_expression_is_left_unfolded() {
         let src = "\
