@@ -338,7 +338,7 @@ impl PlanGraph {
     }
 
     /// Registers the count of `variable`, the binding of a relation held
-    /// to a number of rows (`.limitsize`): one Inspect, which passes the
+    /// to a number of rows (`.limitsize`): one operator, which passes the
     /// binding on under the same name.
     pub fn limit_operator(&mut self, name: String, variable: String) {
         self.push_node(

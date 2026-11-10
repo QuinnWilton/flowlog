@@ -89,12 +89,7 @@ impl Codegen {
             plan_graph.limit_operator(self.display_name(idb_fp), binding.to_string());
         });
         let index = count.index;
-        // A batch at a time, so workers add to the shared count once per
-        // batch rather than once per row.
-        quote! {{
-            let limits = limits.clone();
-            (#rows).inspect_batch(move |_time, updates| limits.count(#index, updates))
-        }}
+        quote! { limits.counted(#index, #rows) }
     }
 
     /// Returns the step loop's condition to keep stepping while no relation
@@ -178,10 +173,7 @@ mod tests {
                 .gen_limit_count(reach, *stratum, quote! { rows }, &binding, &mut None)
                 .to_string();
             let expected = if stratum == last {
-                quote! {{
-                    let limits = limits.clone();
-                    (rows).inspect_batch(move |_time, updates| limits.count(0usize, updates))
-                }}
+                quote! { limits.counted(0usize, rows) }
             } else {
                 quote! { rows }
             };
@@ -209,7 +201,7 @@ mod tests {
             )
             .to_string();
         assert!(
-            counted.contains("limits . count (1usize , updates)"),
+            counted.contains("limits . counted (1usize , rows)"),
             "{counted}"
         );
     }

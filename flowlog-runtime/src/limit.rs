@@ -6,12 +6,25 @@
 //! A relation's count is the sum of the weights of every change its
 //! binding has emitted, so it is the relation's rows so far: inside a loop,
 //! each iteration's changes, which sum to the rows derived until then.
+//!
+//! A row that replaces another, as a lattice relation's better value
+//! does, arrives as an insertion and a retraction that one activation of
+//! the operator before delivers together, in one batch or in two. A
+//! worker therefore adds what an activation hands it at once
+//! ([`Limits::counted`]): added a batch at a time, a relation holding
+//! exactly its budget would pass it between the two.
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+
+use differential_dataflow::AsCollection;
+use differential_dataflow::VecCollection;
+use timely::dataflow::channels::pact::Pipeline;
+use timely::dataflow::operators::generic::Operator;
+use timely::progress::Timestamp;
 
 use crate::diff::Append;
 use crate::diff::Mutable;
@@ -108,7 +121,50 @@ impl Limits {
     /// Panics if `index` is not a position of the budgets the limits were
     /// made with: generated code counts only the relations it made them of.
     pub fn count<D, T, R: Rows>(&self, index: usize, updates: &[(D, T, R)]) {
-        let rows: i64 = updates.iter().map(|(_, _, diff)| diff.rows()).sum();
+        self.add(index, updates.iter().map(|(_, _, diff)| diff.rows()).sum());
+    }
+
+    /// Returns `rows` unchanged, its changes counted as
+    /// [`Self::count`] counts them, everything one activation delivers
+    /// added at once: a replacement's insertion is never counted ahead of
+    /// its retraction, however the two are batched.
+    ///
+    /// # Panics
+    ///
+    /// The dataflow panics as [`Self::count`] does for an `index` that is
+    /// not a budget's position.
+    #[must_use]
+    pub fn counted<'scope, T, D, R>(
+        &self,
+        index: usize,
+        rows: VecCollection<'scope, T, D, R>,
+    ) -> VecCollection<'scope, T, D, R>
+    where
+        T: Timestamp,
+        D: Clone + 'static,
+        R: Rows + Clone + 'static,
+    {
+        let limits = self.clone();
+        rows.inner
+            .unary(Pipeline, "Limit", move |_, _| {
+                move |input, output| {
+                    let mut rows = 0;
+                    input.for_each_time(|time, data| {
+                        let mut session = output.session(&time);
+                        for chunk in data {
+                            rows += chunk.iter().map(|(_, _, diff)| diff.rows()).sum::<i64>();
+                            session.give_container(chunk);
+                        }
+                    });
+                    limits.add(index, rows);
+                }
+            })
+            .as_collection()
+    }
+
+    /// Adds `rows` to the rows of the relation at `index`, recording the
+    /// stop when they grow past its budget.
+    fn add(&self, index: usize, rows: i64) {
         if rows == 0 {
             return;
         }
@@ -184,6 +240,7 @@ impl std::error::Error for LimitExceeded {}
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use timely::dataflow::operators::generic::operator::source;
 
     use super::*;
 
@@ -239,6 +296,43 @@ mod tests {
         limits.count(0, &changes(&[1_i32, 1, 1, -1, -1]));
         limits.count(0, &changes(&[1_i32, 1]));
         assert!(!limits.is_exceeded());
+    }
+
+    /// A relation at its budget that swaps one row for another stays
+    /// within it, though the insertion comes in an earlier batch than the
+    /// retraction: one activation delivers both, and they are added
+    /// together.
+    #[test]
+    fn a_replacement_split_over_two_batches_stays_within_the_budget() {
+        let limits = Limits::new(&[("Dist", 2)]);
+        let counted = limits.clone();
+        timely::execute_directly(move |worker| {
+            worker.dataflow::<u64, _, _>(|scope| {
+                let rows = source(scope, "Rows", |capability, _| {
+                    let mut capability = Some(capability);
+                    move |output| {
+                        if let Some(capability) = capability.take() {
+                            let mut session = output.session(&capability);
+                            session.give_container(&mut vec![
+                                (("a", 0), 0, 1_i32),
+                                (("b", 5), 0, 1),
+                                (("b", 1), 0, 1),
+                            ]);
+                            session.give_container(&mut vec![(("b", 5), 0, -1)]);
+                        }
+                    }
+                })
+                .as_collection();
+                let _ = counted.counted(0, rows);
+            });
+        });
+        assert!(!limits.is_exceeded());
+
+        // Counted a batch at a time, the same changes pass the budget.
+        let batches = Limits::new(&[("Dist", 2)]);
+        batches.count(0, &changes(&[1_i32, 1, 1]));
+        batches.count(0, &changes(&[-1_i32]));
+        assert!(batches.is_exceeded());
     }
 
     /// The first relation past its budget is the one reported, with the
