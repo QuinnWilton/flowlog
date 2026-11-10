@@ -1,0 +1,61 @@
+// ============================================================================
+// Suite   : equijoin_shared_name
+// Feature : two atoms that share no variable, joined on several equalities
+//           that name one variable
+// Covers  : an equality stated twice, and once each way round; two computed
+//           sides equal to one variable; two tuples taken apart into the same
+//           variables and joined to a third atom on one of them, with the
+//           other components named and with `_`; one tuple taken apart twice
+//           into a variable another atom binds. Fusion keys the join on the
+//           variable once and leaves every further equality a filter
+// ============================================================================
+
+.type Ops = (a: int32, b: int32, c: int32)
+.type Ends = (a: int32, b: int32)
+
+.decl Edge(x: int32, y: int32)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+
+.decl Val(z: int32)
+.input Val(IO="file", filename="Val.csv", delimiter=",")
+
+.decl I(s: int32, x: int32)
+.input I(IO="file", filename="I.csv", delimiter=",")
+
+.decl Twice(x: int32)
+Twice(x) :- Edge(x, _), Edge(y, _), x = y, x = y.
+.output Twice
+
+.decl Turned(x: int32)
+Turned(x) :- Edge(x, _), Edge(_, y), x = y, y = x.
+.output Turned
+
+// Both sides of `Edge` are computed, and both equal `z`.
+.decl Near(z: int32)
+Near(z) :- Edge(x, y), Val(z), x + 1 = z, y - 1 = z.
+.output Near
+
+.decl P(s: int32, o: Ops)
+P(s, (x, x, x)) :- I(s, x).
+
+.decl Q(s: int32, o: Ops)
+Q(s, (x, x + 1, x)) :- I(s, x).
+Q(s, (x, x, x)) :- I(s, x), x < 2.
+
+.decl Ax(x: int32, y: int32)
+Ax(x, x * 10) :- I(_, x).
+
+.decl Apart(s: int32, a: int32, y: int32)
+Apart(s, a, y) :- P(s, t), Q(s, u), t = (a, b, c), u = (a, b, c), Ax(b, y).
+.output Apart
+
+.decl Middle(s: int32, y: int32)
+Middle(s, y) :- P(s, t), Q(s, u), t = (_, b, _), u = (_, b, _), Ax(b, y).
+.output Middle
+
+.decl Pair(e: Ends)
+Pair((x, y)) :- Edge(x, y).
+
+.decl Again(x: int32, y: int32)
+Again(x, y) :- Pair(e), Edge(_, x), e = (x, y), e = (x, _).
+.output Again

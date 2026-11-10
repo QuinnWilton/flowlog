@@ -79,22 +79,45 @@ impl RulePlanner {
         // already a bare variable, the other side shadows *its name* (no new
         // column on the bare side); when both sides are computed, both shadow
         // a fresh name.
+        //
+        // A name is shadowed once per side. `A(t, u), B(b), t.0 = b, u.0 = b`
+        // fuses the first equality into the key `b`; a second column of that
+        // name would leave the joined atom holding `b` twice, with a
+        // variable-equality filter only `prepare` applies, and would key `B`
+        // on its one column twice. The second equality stays a comparison,
+        // which the fold after the join pushes down as a filter. An equality
+        // stated twice asks for the column it already has, and is consumed
+        // with the first.
         let mut lhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
         let mut rhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
-        let consumed: Vec<usize> = fusable.iter().map(|&(comp_id, ..)| comp_id).collect();
+        let mut consumed: Vec<usize> = Vec::new();
         for (comp_id, l, r) in fusable {
-            match (l.plain_var(), r.plain_var()) {
-                (_, Some(sig)) => {
-                    lhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), l));
-                }
-                (Some(sig), None) => {
-                    rhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), r));
-                }
+            let (shadows, name, expr) = match (l.plain_var(), r.plain_var()) {
+                (_, Some(sig)) => (
+                    &mut lhs_shadows,
+                    catalog.signature_to_variable(&sig)?.clone(),
+                    l,
+                ),
+                (Some(sig), None) => (
+                    &mut rhs_shadows,
+                    catalog.signature_to_variable(&sig)?.clone(),
+                    r,
+                ),
                 (None, None) => {
                     let name = Variable::EquijoinKey(comp_id);
                     lhs_shadows.push((name.clone(), l));
                     rhs_shadows.push((name, r));
+                    consumed.push(comp_id);
+                    continue;
                 }
+            };
+            match shadows.iter().find(|(shadowed, _)| *shadowed == name) {
+                None => {
+                    shadows.push((name, expr));
+                    consumed.push(comp_id);
+                }
+                Some((_, shadowing)) if *shadowing == expr => consumed.push(comp_id),
+                Some(_) => {}
             }
         }
 
@@ -270,6 +293,8 @@ impl RulePlanner {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::test_harness::rule_planner;
 
@@ -488,6 +513,82 @@ mod tests {
             2,
             3,
         );
+    }
+
+    /// An equality stated twice, either way round, asks for the one shadow
+    /// column: both statements are consumed and the join keys on it once.
+    #[rstest]
+    #[case("x = y, x = y")]
+    #[case("x = y, y = x")]
+    fn join_fuses_a_repeated_equality_once(#[case] equalities: &str) {
+        assert_equijoin_fused(
+            &format!(
+                "\
+                .decl A(x: int32)\n\
+                .decl B(y: int32)\n\
+                .decl Out(x: int32, y: int32)\n\
+                .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+                .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+                .output Out\n\
+                Out(x, y) :- A(x), B(y), {equalities}.\n"
+            ),
+            1,
+            0,
+        );
+    }
+
+    /// Two sides of one atom equal to one variable of the other: the first
+    /// equality becomes the key and the second stays a comparison over the
+    /// joined atom, which then holds the variable once. A second column of
+    /// the name would leave a variable-equality filter no later step applies.
+    // Cases: the equalities, the computed columns the key takes.
+    #[rstest]
+    #[case("x + 1 = z, w - 1 = z", 1)]
+    #[case("z = x, z = w", 0)]
+    fn join_keys_once_on_a_variable_two_equalities_name(
+        #[case] equalities: &str,
+        #[case] n_computed_cols: usize,
+    ) {
+        let (mut planner, mut catalog) = rule_planner(&format!(
+            "\
+            .decl A(x: int32, w: int32)\n\
+            .decl B(z: int32)\n\
+            .decl Out(x: int32, z: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(x, z) :- A(x, w), B(z), {equalities}.\n"
+        ));
+        planner.prepare(&mut catalog).expect("prepare");
+        planner.join(&mut catalog, (0, 1)).expect("join");
+
+        let join = find_join(&planner);
+        let (left, right) = join.input_kv_layout();
+        assert_eq!(left.key().len(), 1);
+        assert_eq!(right.expect("right layout").key().len(), 1);
+        let shadows: usize = planner
+            .transformation_infos()
+            .iter()
+            .filter(|t| t.output_name().starts_with("π⁺"))
+            .map(|t| t.output_kv_layout().value().len() - 2)
+            .sum();
+        assert_eq!(shadows, 1, "one shadow column for the one name");
+        let computed: usize = planner
+            .transformation_infos()
+            .iter()
+            .filter(|t| t.output_name().starts_with("π⁺"))
+            .flat_map(|t| t.output_kv_layout().value().to_vec())
+            .filter(|p| p.plain_var().is_none())
+            .count();
+        assert_eq!(computed, n_computed_cols);
+        assert!(
+            planner
+                .transformation_infos()
+                .iter()
+                .any(|t| t.output_name().starts_with("σ")),
+            "the second equality filters the joined atom"
+        );
+        assert!(catalog.is_planned());
     }
 
     /// No connecting condition at all: the empty-key cross product must be
