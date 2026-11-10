@@ -1,0 +1,20 @@
+// ============================================================================
+// Suite   : agg_braces_reread_atom
+// Feature : an aggregate whose braces read an atom the body reads alike
+// Covers  : `Edge("b", _)` read by a join in the body and by a filter in
+//           the braces is built once keyed for the join and once as rows
+//           for the filter; the body's semijoin holds no more than
+//           `Edge("b", _)` does, so sharing serves it from the rows. With
+//           the count unread and with the count read
+// ============================================================================
+
+.decl Edge(x: symbol, y: symbol)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+
+.decl Flag(x: symbol)
+Flag("k") :- Edge("b", v), Edge(_, v), n = count : { Edge("b", "a") }.
+.output Flag
+
+.decl Counted(x: symbol, n: int32)
+Counted("k", n) :- Edge("b", v), Edge(_, v), n = count : { Edge("b", "a") }.
+.output Counted

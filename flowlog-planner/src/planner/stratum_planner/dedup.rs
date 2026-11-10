@@ -1577,6 +1577,34 @@ mod tests {
         assert!(producers_precede_readers(later));
     }
 
+    /// The body's semijoin `Edge("b", v), Edge(_, v)` holds what
+    /// `Edge("b", _)` holds, which the braces read too, so the cover drops
+    /// the join and serves its rows from the braces' copy. That copy is
+    /// rows already, read as rows by the filter the rule planner built
+    /// over it: a keyed copy would have to become rows under that filter.
+    #[test]
+    fn a_join_is_served_by_the_rows_an_aggregates_braces_read() {
+        let pp = program_planner(
+            "\
+            .decl Edge(x: string, y: string)\n\
+            .decl Flag(x: string)\n\
+            .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
+            .output Flag\n\
+            Flag(\"k\") :- Edge(\"b\", v), Edge(_, v), n = count : Edge(\"b\", \"a\").\n",
+        );
+        let stratum = &pp.strata()[0];
+        let txs = stratum.non_recursive_transformations();
+
+        assert_eq!(
+            txs.iter()
+                .filter(|tx| !tx.is_unary() && !matches!(tx, Transformation::AggToRow { .. }))
+                .count(),
+            1,
+            "only the join back to the count is computed"
+        );
+        assert!(producers_precede_readers(stratum));
+    }
+
     /// Past `EXACT_COVER_LIMIT` members the greedy cover picks the
     /// servers, and it too keeps a server keyed while an aggregate reads
     /// it: the twelve copies of `K` are served from the sum's matches,

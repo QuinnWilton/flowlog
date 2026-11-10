@@ -223,20 +223,6 @@ impl RulePlanner {
                 continue;
             }
 
-            // A keyed output is the shape a join, an antijoin, or an
-            // aggregate reads, and codegen arranges each one. Only maps
-            // read a producer that fuse could not merge into its several
-            // readers, as the keys an aggregate's braces start from and the
-            // groups taken beside them, so it writes rows instead.
-            let rows = consumers
-                .iter()
-                .all(|&consumer| self.transformation_infos[consumer].is_map());
-            if rows {
-                for &consumer in &consumers {
-                    self.transformation_infos[consumer].read_input_as_rows()?;
-                }
-            }
-
             let consumer_layouts = self.collect_consumer_layout_indices(&consumers, tx_fp)?;
             let producer_consumer_assignments =
                 Self::assign_layout_to_producer(tx_fp, &producer_indices, &consumer_layouts)?;
@@ -247,6 +233,27 @@ impl RulePlanner {
                     "[fuse_kv_layout] fuse at producer fp {:#018x} -> consumers {:?}; key ids: {:?}, value ids: {:?}",
                     tx_fp, consumers, key_indices, value_indices
                 );
+                // A keyed output is the shape a join, an antijoin, or an
+                // aggregate reads, and codegen arranges each one. Only maps
+                // read a producer that fuse could not merge into its several
+                // readers, as the keys an aggregate's braces start from and
+                // the groups taken beside them, so it writes rows instead.
+                //
+                // The readers that decide are this producer's own. A rule
+                // that reads one atom alike in its body and in an
+                // aggregate's braces builds the collection twice under one
+                // fingerprint, and each copy takes the layout of the
+                // readers assigned to it: the body's join does not key the
+                // copy the braces' map reads.
+                let rows = consumers
+                    .iter()
+                    .all(|&consumer| self.transformation_infos[consumer].is_map());
+                if rows {
+                    for &consumer in &consumers {
+                        self.transformation_infos[consumer].read_input_as_rows()?;
+                    }
+                }
+
                 // Update producer layout and fingerprint
                 let mut new_output_fp = 0u64;
                 for producer_idx in producers {
@@ -606,6 +613,47 @@ mod tests {
             before, after,
             "EDB-input filter must not be fused into its (absent) producer"
         );
+    }
+
+    /// A rule reading one atom alike in its body and in an aggregate's
+    /// braces builds the collection twice under one fingerprint. The copy
+    /// the body's join reads is keyed; the copy only the braces' filter
+    /// reads is rows, and the filter reads it as rows, whatever reads the
+    /// other copy.
+    #[test]
+    fn a_copy_only_a_map_reads_is_rows_beside_a_copy_a_join_reads() {
+        let (mut planner, mut catalog) = rule_planner(
+            "\
+            .decl Edge(x: string, y: string)\n\
+            .decl Flag(x: string)\n\
+            .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
+            .output Flag\n\
+            Flag(\"k\") :- Edge(\"b\", v), Edge(_, v), n = count : Edge(\"b\", \"a\").\n",
+        );
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("plan");
+        planner
+            .fuse(catalog.original_atom_fingerprints())
+            .expect("fuse");
+
+        let infos = planner.transformation_infos();
+        // The two copies of `Edge("b", _)`: the only steps filtering `edge`
+        // itself on a constant.
+        let copies: Vec<&TransformationInfo> = infos
+            .iter()
+            .filter(|t| t.input_name() == ("edge", None) && t.to_string().contains("= \"b\""))
+            .collect();
+        let rows: Vec<bool> = copies.iter().map(|t| t.is_row_output()).collect();
+        assert_eq!(rows, [false, true]);
+        assert_eq!(copies[0].output_kv_layout().key().len(), 1);
+
+        let filter = infos
+            .iter()
+            .find(|t| t.input_info_fp().0 == copies[1].output_info_fp())
+            .expect("the braces' filter reads the second copy");
+        assert!(filter.is_map());
+        assert!(filter.is_row_input());
     }
 
     /// A map whose input another transformation reads too stays: fusing
