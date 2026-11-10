@@ -1,0 +1,32 @@
+// ============================================================================
+// Suite   : partial_share
+// Feature : a collection that drops the rows a partial function has no
+//           value for serves only the rules that drop them too
+// Covers  : two rules over one join, one computing `to_number` or a
+//           quotient in its head and the other not; the rule without it
+//           keeps the rows the other loses, whichever comes first, and a
+//           third rule computing the same quotient shares the dropped ones
+// ============================================================================
+
+.decl Text(s: symbol)
+.input Text(IO="file", filename="Text.csv", delimiter=",")
+
+.decl Pair(x: int32, y: int32)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+
+.decl Any(n: int32, s: symbol)
+Any(5, "any") :- Text(_), Pair(_, _).
+Any(to_number(s), s) :- Text(s), Pair(_, _).
+.output Any
+
+.decl Quotient(x: int32, q: int32)
+Quotient(x, x / y) :- Pair(x, y), Text(_).
+.output Quotient
+
+.decl Divisor(x: int32, y: int32)
+Divisor(x, y) :- Pair(x, y), Text(_).
+.output Divisor
+
+.decl Scaled(q: int32)
+Scaled(x / y) :- Pair(x, y), Text(_).
+.output Scaled

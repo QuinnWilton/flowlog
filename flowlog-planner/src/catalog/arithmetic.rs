@@ -70,6 +70,21 @@ impl FactorPos {
         }
     }
 
+    /// Returns `true` if this factor holds a partial function
+    /// ([`ArithmeticPos::is_partial`]).
+    fn is_partial(&self) -> bool {
+        match self {
+            FactorPos::Var(_) | FactorPos::Const(_) => false,
+            FactorPos::FnCall { args, .. } => args.iter().any(ArithmeticPos::is_partial),
+            FactorPos::Builtin { op, args } => {
+                op.is_partial() || args.iter().any(ArithmeticPos::is_partial)
+            }
+            FactorPos::Group(a) => a.is_partial(),
+            FactorPos::Tuple { fields } => fields.iter().any(ArithmeticPos::is_partial),
+            FactorPos::TupleProj { tuple, .. } => tuple.is_partial(),
+        }
+    }
+
     /// Rewrites this factor top-down: the factor becomes `f(factor)` when
     /// that is `Some`, otherwise its sub-expressions are rewritten in turn
     /// and the factor is rebuilt around them.
@@ -330,6 +345,18 @@ impl ArithmeticPos {
         } else {
             None
         }
+    }
+
+    /// Returns `true` if the expression applies a partial function
+    /// anywhere inside it, an operator or a built-in that has no value
+    /// for some operands, so that the expression may have no value for a
+    /// row. A step that evaluates it derives nothing from such a row.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.init.is_partial()
+            || self
+                .rest
+                .iter()
+                .any(|(op, factor)| op.is_partial() || factor.is_partial())
     }
 
     /// Returns all variable signatures referenced, in source order.

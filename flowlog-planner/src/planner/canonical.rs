@@ -18,7 +18,10 @@
 //! ```
 //!
 //! Forms that agree on everything but `key` and `value` are the candidates
-//! for serving one collection from another.
+//! for serving one collection from another. One serves another only when
+//! it holds every row the other does: a collection that computed a partial
+//! function, `x / y` say, has no row where that had no value, and its
+//! form names the expression as a guard.
 //!
 //! # Deriving a form
 //!
@@ -126,6 +129,15 @@ pub(crate) struct CanonicalForm {
     key: Vec<ArithmeticPos>,
     /// Expression behind each value column.
     value: Vec<ArithmeticPos>,
+    /// Expressions a row must have a value for, sorted and distinct: each
+    /// output expression holding a partial function that some step on the
+    /// way to this collection evaluated, whether or not the collection
+    /// still carries it. A step derives nothing from a row it evaluates
+    /// such an expression outside its domain for, so the collection holds
+    /// only the rows of its body that every guard has a value for. A
+    /// filter needs no guard: it is part of the body, and holds only
+    /// where both its sides have a value.
+    guards: Vec<ArithmeticPos>,
 }
 
 /// What a form reads rows from: a relation read positively, or an
@@ -274,6 +286,7 @@ impl CanonicalForm {
             filters: Vec::new(),
             key: Vec::new(),
             value: Vec::new(),
+            guards: Vec::new(),
         }
     }
 
@@ -292,6 +305,7 @@ impl CanonicalForm {
                     ArithmeticPos::from_var_signature(AtomArgumentSignature::new(atom, argument))
                 })
                 .collect(),
+            guards: Vec::new(),
         }
     }
 
@@ -352,7 +366,7 @@ impl CanonicalForm {
                     .iter()
                     .map(|expr| Self::atom_expr(expr, &exprs))
                     .collect::<Result<_, _>>()?;
-                Ok(form.normalized(equalities))
+                Ok(form.guarding_outputs().normalized(equalities))
             }
             TransformationInfo::JoinToKV {
                 left_input_kv_layout,
@@ -421,8 +435,9 @@ impl CanonicalForm {
                         .iter()
                         .map(|expr| Self::atom_expr(expr, &exprs))
                         .collect::<Result<_, _>>()?,
+                    guards: [left.guards.clone(), right.guards].concat(),
                 };
-                Ok(form.normalized(equalities))
+                Ok(form.guarding_outputs().normalized(equalities))
             }
             TransformationInfo::AntiJoinToKV {
                 left_input_kv_layout,
@@ -507,8 +522,9 @@ impl CanonicalForm {
                         .iter()
                         .map(|expr| Self::atom_expr(expr, &exprs))
                         .collect::<Result<_, _>>()?,
+                    guards: [right.guards.clone(), filter_side.guards].concat(),
                 };
-                Ok(form.normalized(equalities))
+                Ok(form.guarding_outputs().normalized(equalities))
             }
             TransformationInfo::AggregateToKV {
                 matches_input_kv_layout,
@@ -597,10 +613,28 @@ impl CanonicalForm {
                         .iter()
                         .map(|expr| Self::atom_expr(expr, &exprs))
                         .collect::<Result<_, _>>()?,
+                    // The matches' and the groups' guards are inside the
+                    // aggregate's own form: they decide its answers.
+                    guards: Vec::new(),
                 };
-                Ok(form.normalized(equalities))
+                Ok(form.guarding_outputs().normalized(equalities))
             }
         }
+    }
+
+    /// This form with a guard for each of its output expressions that
+    /// holds a partial function: the step computing them derives nothing
+    /// from a row one of them has no value for.
+    fn guarding_outputs(mut self) -> Self {
+        let partial: Vec<ArithmeticPos> = self
+            .key
+            .iter()
+            .chain(&self.value)
+            .filter(|expr| expr.is_partial())
+            .cloned()
+            .collect();
+        self.guards.extend(partial);
+        self
     }
 
     /// The expression this form holds at each column `layout` names:
@@ -743,8 +777,8 @@ impl CanonicalForm {
 // Sharing
 // =============================================================================
 impl CanonicalForm {
-    /// A hash of everything but the outputs, equal for forms with the
-    /// same body; [`Self::same_body`] tells a collision from a match.
+    /// A hash of everything but the outputs and the guards, equal for
+    /// forms with the same body; [`Self::same_body`] tells a collision from a match.
     pub(crate) fn body_hash(&self) -> u64 {
         // Bodies come from the program, never from an adversary, and a
         // collision only costs a `same_body` comparison, so FxHasher's
@@ -762,11 +796,13 @@ impl CanonicalForm {
         (self.atoms.len() + self.negated.len(), self.filters.len())
     }
 
-    /// Whether the two forms agree on everything but the outputs: the
-    /// relations read and negated, the classes and the filters. Such
-    /// forms hold the same rows and differ only in which
-    /// expressions of those rows they carry, so one can serve the other by
-    /// a map when it carries the columns the other needs.
+    /// Whether the two forms agree on everything but the outputs and the
+    /// guards: the relations read and negated, the classes and the
+    /// filters. Such forms range over the same rows of the body and
+    /// differ only in which expressions of those rows they carry and
+    /// which rows their guards drop, so one can serve the other by a map
+    /// when it carries the columns the other needs and drops no row the
+    /// other keeps ([`Self::flow_over`]).
     pub(crate) fn same_body(&self, other: &Self) -> bool {
         self.atoms == other.atoms
             && self.negated == other.negated
@@ -778,13 +814,14 @@ impl CanonicalForm {
     /// flow of the map that would produce this form's rows from it. An
     /// output expression `server` also outputs is read from that
     /// position; any other is rewritten over the positions of the plain
-    /// columns it names. `None` unless the two forms have the same body
-    /// and every output can be read one of these two ways.
+    /// columns it names. `None` unless the two forms have the same body,
+    /// every output can be read one of these two ways, and the map's rows
+    /// are this form's ([`Self::guarded_by`]).
     pub(crate) fn flow_over(
         &self,
         server: &Self,
     ) -> Option<(Vec<ArithmeticArgument>, Vec<ArithmeticArgument>)> {
-        if !self.same_body(server) {
+        if !self.same_body(server) || !self.guarded_by(server) {
             return None;
         }
         let mut outputs: HashMap<&ArithmeticPos, TransformationArgument> = HashMap::default();
@@ -814,6 +851,25 @@ impl CanonicalForm {
                 .collect::<Option<Vec<_>>>()
         };
         Some((read(&self.key)?, read(&self.value)?))
+    }
+
+    /// Whether a map over `server`, a form of the same body, holds
+    /// exactly the rows this form does. Forms of one body differ in the
+    /// rows they hold only by their guards, so two things must hold.
+    /// `server` drops no row this form keeps: each of its guards is one
+    /// of this form's. And the map drops every row this form does: a
+    /// guard `server` lacks is an output of this form, which the map
+    /// computes and so guards itself.
+    fn guarded_by(&self, server: &Self) -> bool {
+        server
+            .guards
+            .iter()
+            .all(|guard| self.guards.contains(guard))
+            && self.guards.iter().all(|guard| {
+                server.guards.contains(guard)
+                    || self.key.contains(guard)
+                    || self.value.contains(guard)
+            })
     }
 
     /// This form with every column a value column, keys first: the form of
@@ -930,7 +986,7 @@ impl CanonicalForm {
     fn merge_duplicate_reads(&mut self) {
         loop {
             // Arguments the form refers to, per atom: a class member, a
-            // filter operand, or an output column.
+            // filter operand, an output column, or a guard.
             let mut referenced: BTreeMap<AtomSignature, BTreeSet<usize>> = BTreeMap::new();
             for column in self.classes.iter().flatten().chain(
                 self.filters
@@ -938,6 +994,7 @@ impl CanonicalForm {
                     .flat_map(|filter| [filter.left(), filter.right()])
                     .chain(&self.key)
                     .chain(&self.value)
+                    .chain(&self.guards)
                     .flat_map(ArithmeticPos::signatures),
             ) {
                 referenced
@@ -1093,7 +1150,10 @@ impl CanonicalForm {
     /// is named, positive members first, so `B(x), !N(x)` with the class
     /// `{b.0, !n.0}` spells its output `b.0`. Safety binds every negated
     /// column to a positive one, so every class has a positive member. An
-    /// equality the substitution turns into `0.0 = 0.0` is dropped.
+    /// equality the substitution turns into `0.0 = 0.0` is dropped; one
+    /// between two spellings of a partial expression, `1 / 0.0 = 1 / 0.0`,
+    /// holds only where the expression has a value, and becomes its
+    /// guard.
     fn with_representatives(mut self) -> Self {
         for class in &mut self.classes {
             class.sort_unstable_by_key(|column| (!column.atom_signature().is_positive(), *column));
@@ -1116,7 +1176,7 @@ impl CanonicalForm {
             };
             FactorPos::Var(*target)
         };
-        self.filters = self
+        let (reflexive, filters): (Vec<_>, Vec<_>) = self
             .filters
             .iter()
             .map(|filter| {
@@ -1126,13 +1186,26 @@ impl CanonicalForm {
                     filter.right().map_vars(&substitute),
                 )
             })
-            .filter(|filter| {
-                *filter.operator() != ComparisonOperator::Equal || filter.left() != filter.right()
-            })
-            .collect();
-        for expr in self.key.iter_mut().chain(self.value.iter_mut()) {
+            .partition(|filter| {
+                *filter.operator() == ComparisonOperator::Equal && filter.left() == filter.right()
+            });
+        self.filters = filters;
+        for expr in self
+            .key
+            .iter_mut()
+            .chain(self.value.iter_mut())
+            .chain(self.guards.iter_mut())
+        {
             *expr = expr.map_vars(&substitute);
         }
+        // `e = e` holds wherever `e` has a value: it goes when `e` is
+        // total, and is the guard of `e` otherwise.
+        self.guards.extend(
+            reflexive
+                .into_iter()
+                .map(|filter| filter.left().clone())
+                .filter(ArithmeticPos::is_partial),
+        );
         self
     }
 
@@ -1184,10 +1257,19 @@ impl CanonicalForm {
             .collect();
         let key = self.key.iter().map(&unalias).collect();
         let value = self.value.iter().map(&unalias).collect();
+        // A guard an alias spells as a plain column is the defining
+        // equality's own: that filter holds only where the value exists.
+        let guards = self
+            .guards
+            .iter()
+            .map(&unalias)
+            .filter(ArithmeticPos::is_partial)
+            .collect();
         Self {
             filters,
             key,
             value,
+            guards,
             ..self
         }
     }
@@ -1215,10 +1297,12 @@ impl CanonicalForm {
             .then_some((computed, column))
     }
 
-    /// Step 6: filters sorted and distinct.
+    /// Step 6: filters and guards sorted and distinct.
     fn with_sorted_filters(mut self) -> Self {
         self.filters.sort_unstable();
         self.filters.dedup();
+        self.guards.sort_unstable();
+        self.guards.dedup();
         self
     }
 
@@ -1242,7 +1326,12 @@ impl CanonicalForm {
                 )
             })
             .collect();
-        for expr in self.key.iter_mut().chain(self.value.iter_mut()) {
+        for expr in self
+            .key
+            .iter_mut()
+            .chain(self.value.iter_mut())
+            .chain(self.guards.iter_mut())
+        {
             *expr = expr.map_vars(&factor);
         }
     }
@@ -1252,7 +1341,8 @@ impl CanonicalForm {
 // Display
 // =============================================================================
 impl fmt::Display for CanonicalForm {
-    /// One line with every section, empty ones included:
+    /// One line with every section, empty ones included but for the
+    /// guards, which follow as `defined(1 / 0.1)` when there are any:
     /// `atoms(r, s) not(n) eq(0.1 = 1.0 = !0.0) where(5 < 0.2) key()
     /// value(0.0, 1.1)`.
     /// Columns are `atom.argument` into `atoms`, or `!atom.argument` into
@@ -1304,7 +1394,11 @@ impl fmt::Display for CanonicalForm {
             " key({}) value({})",
             exprs(&self.key),
             exprs(&self.value)
-        )
+        )?;
+        if !self.guards.is_empty() {
+            write!(f, " defined({})", exprs(&self.guards))?;
+        }
+        Ok(())
     }
 }
 
@@ -2450,6 +2544,59 @@ mod tests {
         assert_eq!(
             head_form(&pp, "out"),
             "atoms(a, a) not() eq(0.0 = 1.0) where() key() value(0.1, 1.2)"
+        );
+    }
+
+    /// A head that computes a partial function holds only the rows it has
+    /// a value for, and its form says so beside the body it shares with
+    /// the head that keeps them all.
+    #[test]
+    fn a_partial_output_is_a_guard_of_the_form() {
+        let pp = program_planner(
+            "\
+            .decl A(x: int32, y: int32)\n\
+            .decl Quotient(x: int32, q: int32)\n\
+            .decl Whole(x: int32, y: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .output Quotient\n\
+            .output Whole\n\
+            Quotient(x, x / y) :- A(x, y).\n\
+            Whole(x, y) :- A(x, y).\n",
+        );
+
+        assert_eq!(
+            head_form(&pp, "quotient"),
+            "atoms(a) not() eq() where() key() value(0.0, 0.0 / 0.1) defined(0.0 / 0.1)"
+        );
+        assert_eq!(
+            head_form(&pp, "whole"),
+            "atoms(a) not() eq() where() key() value(0.0, 0.1)"
+        );
+    }
+
+    /// `e = e` holds wherever `e` has a value: for a partial `e` it is
+    /// the guard of `e`, not an equality to drop.
+    #[test]
+    fn an_expression_held_equal_to_itself_is_its_guard_when_partial() {
+        let pp = program_planner(
+            "\
+            .decl A(x: int32, y: int32)\n\
+            .decl Defined(x: int32)\n\
+            .decl All(x: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .output Defined\n\
+            .output All\n\
+            Defined(x) :- A(x, y), x / y = x / y.\n\
+            All(x) :- A(x, y), x band y = x band y.\n",
+        );
+
+        assert_eq!(
+            head_form(&pp, "defined"),
+            "atoms(a) not() eq() where() key() value(0.0) defined(0.0 / 0.1)"
+        );
+        assert_eq!(
+            head_form(&pp, "all"),
+            "atoms(a) not() eq() where() key() value(0.0)"
         );
     }
 

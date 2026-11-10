@@ -76,6 +76,28 @@ impl ArithmeticOperator {
         }
     }
 
+    /// Returns `true` if the operator may have no value for some
+    /// operands: an integer `/` or `%` by zero. A rule derives no row
+    /// from a binding that applies one there. Float operands are IEEE's
+    /// and always have a value, which only the types can tell, so this
+    /// errs on the side of `true`.
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        match self {
+            Self::Divide | Self::Modulo => true,
+            Self::Plus
+            | Self::Minus
+            | Self::Multiply
+            | Self::Power
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ShiftLeft
+            | Self::ShiftRight
+            | Self::ShiftRightUnsigned => false,
+        }
+    }
+
     /// Binding strength, weakest first: bitwise or, xor, and; shifts;
     /// additive; multiplicative; power. The same ladder as C, with `^`
     /// on top.

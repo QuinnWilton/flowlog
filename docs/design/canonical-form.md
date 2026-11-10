@@ -10,16 +10,19 @@ This note proves that. It does *not* prove the converse; two spellings of one qu
 
 A **database** `D` maps each relation name to a finite set of tuples.
 
-A **form** is `F = (A, N, E, Phi, k, v)`:
+A **form** is `F = (A, N, E, Phi, k, v, G)`:
 
 - `A = [A_0 .. A_{m-1}]`, the positive relation names it reads;
 - `N = [N_0 .. N_{p-1}]`, the negated relation names;
 - columns `i.j` (argument `j` of `A_i`) and `!i.j` (argument `j` of `N_i`);
 - `E`, a set of classes, each a set of at least two columns;
 - `Phi`, a set of comparisons over expressions in columns;
-- `k`, `v`, sequences of expressions: the key and value columns.
+- `k`, `v`, sequences of expressions: the key and value columns;
+- `G`, a set of expressions: the guards.
 
 A **valuation** `a` picks `a(i)` in `D(A_i)` for each positive atom, and `a(i.j)` is that tuple's argument `j`. Expressions evaluate under `a` in the obvious way.
+
+An expression may be **partial**: integer `/` and `%` have no value for a zero divisor, and `to_number` and `substr` none outside the domains `flowlog_runtime::builtin` gives them. A comparison holds under `a` only when both its sides have a value, and a step derives no row from a valuation that gives one of the expressions it computes none. `a` **defines** an expression when the expression has a value under it.
 
 Two well-formedness invariants hold of every form this module builds:
 
@@ -32,8 +35,11 @@ By (W1) the constraints split into `E_pos, Phi_pos` (no negated column) and, for
 [[F]](D) = { (eval_a(k), eval_a(v))
            | a in product of D(A_i),
              a satisfies E_pos and Phi_pos,
+             a defines every expression of G, k and v,
              for every n: no t in D(N_n) has (a, t) satisfy E_n, Phi_n }
 ```
+
+Every form this module builds has each partial expression of `k` and `v` in `G`, so "defines `G`" says it all. `G` also holds what `k` and `v` no longer show: an expression an earlier step computed and a later one projected away took its rows with it.
 
 This is a set of key/value pairs: the rows of a collection.
 
@@ -48,7 +54,8 @@ This is a set of key/value pairs: the rows of a collection.
   dedup flattens. Row-set equality is therefore the right notion for
   substituting one collection for another.
 - **(P3) Expressions are pure.** A function call denotes a deterministic
-  function of its arguments.
+  function of its arguments, partial for the operators and built-ins
+  `is_partial` names and total otherwise.
 - **(P4) One database.** Both collections are evaluated against the same
   `D`. See "Scope" below; this is the only assumption a caller can break.
 
@@ -64,12 +71,15 @@ If the input forms denote their collections' rows, so does the derived
 form. By cases on the transformation.
 
 **Unary.** The output is `{ (eval(out.key, r), eval(out.value, r)) | r in
-rows(L), r satisfies the predicates }`. By (P1), `column_exprs` maps each
+rows(L), r satisfies the predicates and defines the outputs }`. By (P1), `column_exprs` maps each
 layout column of `L` to the expression `F_L` holds at that position, and
 `atom_expr` composes an output expression with that map. The predicates
 become classes (a plain equality between columns) or filters. So the
 derived `k`, `v` evaluate exactly as the output's expressions do on `r`,
-under the same constraints.
+under the same constraints. The derived `G` is `F_L`'s with every partial
+output expression added, so a valuation defines it exactly when `r` is a
+row of `L` that the step keeps. The other cases add their outputs to the
+guards of their inputs in the same way.
 
 **Join.** The output is the pairs of an `L` row and an `R` row whose keys
 agree position by position, so the added constraint is exactly
@@ -115,9 +125,11 @@ same denotation; taking the smallest picks one of them.
 
 **Step 4, representatives.** A column is replaced by another in the same
 class. Every `a` in the denotation makes them equal, so every expression
-evaluates the same. A filter whose two sides became syntactically equal
-is an equality every `a` satisfies, so dropping it changes nothing; note
-that only `=` is dropped, since `x < x` is false rather than vacuous.
+evaluates the same. A filter whose two sides became syntactically equal,
+`e = e`, holds exactly where `a` defines `e`: every `a` satisfies it when
+`e` is total, so dropping it changes nothing, and for a partial `e` it
+moves to `G`, which says the same. Only `=` is treated so, since `x < x`
+is false rather than vacuous.
 Only positive columns are substituted, which is what preserves (W1):
 rewriting a negated column to a positive representative would move a
 filter out of `Phi_n` into `Phi_pos` and turn a constraint on the negated
@@ -125,8 +137,9 @@ atom into a constraint on the row.
 
 **Step 5, aliases.** A computed expression `e` is replaced by a plain
 positive column `c` only when the filter `c = e` is present and retained,
-so every `a` in the denotation has `a(c) = eval_a(e)`. The defining
-filter itself is not rewritten; rewriting it through its own alias would
+so every `a` in the denotation has `a(c) = eval_a(e)`, and defines `e`:
+a guard the rewriting leaves total is implied by that filter and goes.
+The defining filter itself is not rewritten; rewriting it through its own alias would
 turn it into `c = c` and step 4 would drop it, destroying the premise. A
 constant is never an alias, so `x = 5` leaves other occurrences of `5`
 alone, and the target is never a negated column, which no output may
@@ -187,6 +200,16 @@ unchanged. QED
 **Corollary (no false sharing).** If `F(C1) = F(C2)` and (P4) holds, then
 `rows(C1) = rows(C2)`. Equal values have equal denotations, and by the
 theorem each denotation is the collection's rows.
+
+**Corollary (serving).** Let `F1` and `F2` agree on `A`, `N`, `E` and
+`Phi`, the *body*. A map over `C2` that computes `k1`, `v1` holds
+`rows(C1)` when `G2` is a subset of `G1` and every guard of `G1` outside
+`G2` is one of `k1`, `v1`. The valuations of the body that define `G2`
+are those `C2` holds a row for. The map keeps the ones that also define
+`k1` and `v1`, which by the second condition are those that define all
+of `G1`: the valuations of `C1`. Without the first condition `C2` would
+lack a row `C1` holds. This is `guarded_by`; a form that computes
+`to_number(s)` serves no form of the same body that does not.
 
 ## Scope: the one assumption a caller can break
 

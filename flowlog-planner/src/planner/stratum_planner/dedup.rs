@@ -4,7 +4,7 @@
 //! Every rule plans on its own, so the stratum's transformations repeat
 //! work, their own and the earlier strata's. `merge_equal` makes
 //! collections with the same form and shape one collection. `cover_bodies`
-//! then takes each set of collections that hold the same rows, largest
+//! then takes each set of collections over the same body, largest
 //! bodies first, and picks which of them to compute so that every one the
 //! rest of the plan needs is computed or a map over a computed one, with
 //! the fewest joins. A computed collection left with no join reading it
@@ -39,7 +39,7 @@ use crate::planner::TransformationFlow;
 impl StratumPlanner {
     /// Folds the rules' transformations into one pipeline where equal
     /// work runs once: equal collections are merged, and of the
-    /// collections holding the same rows only as many are computed as the
+    /// collections over the same body only as many are computed as the
     /// rest of the plan needs, the others becoming maps over them or
     /// aliases of them. The collections in `preludes` count as computed
     /// already. The inputs in `relation_bindings` follow: when a rule output
@@ -142,9 +142,9 @@ impl StratumPlanner {
 
     // --- Covered collections ---
 
-    /// Decides, for each set of collections holding the same rows, which
+    /// Decides, for each set of collections over the same body, which
     /// are computed and which are maps over, or aliases of, a computed
-    /// one. Sets are taken largest body first, so what a set must provide
+    /// one that holds every row they do. Sets are taken largest body first, so what a set must provide
     /// to the rest of the plan is settled before the set is decided: a
     /// collection is needed when a relation unions it or a transformation
     /// outside its set reads it, and a collection nothing needs is left
@@ -1191,6 +1191,50 @@ mod tests {
             .filter(|tx| !tx.is_unary())
             .count();
         assert_eq!(binary, 2);
+    }
+
+    /// `Kept` and `Parsed` read the same join, but `Parsed` has no row
+    /// where `to_number` has no value: a map over it would lose the rows
+    /// `Kept` holds for those. `Kept` drops nothing, so it serves
+    /// `Parsed`, whose map computes `to_number` and drops them itself.
+    #[test]
+    fn a_collection_that_drops_rows_serves_no_collection_that_keeps_them() {
+        let pp = program_planner(
+            "\
+            .decl S(s: string)\n\
+            .decl N(n: int32)\n\
+            .decl Kept(s: string)\n\
+            .decl Parsed(v: int32, s: string)\n\
+            .input S(IO=\"file\", filename=\"S.csv\", delimiter=\",\")\n\
+            .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
+            .output Kept\n\
+            .output Parsed\n\
+            Parsed(to_number(s), s) :- S(s), N(_).\n\
+            Kept(s) :- S(s), N(_).\n",
+        );
+        let stratum = &pp.strata()[0];
+        let txs = stratum.non_recursive_transformations();
+        let kept_head = stratum.relation_bindings()[&compute_fp("kept")].inputs()[0];
+        let parsed_head = stratum.relation_bindings()[&compute_fp("parsed")].inputs()[0];
+
+        let kept = txs
+            .iter()
+            .find(|tx| tx.output().fingerprint() == kept_head)
+            .expect("Kept's head is still produced");
+        assert!(
+            kept.input_fingerprints()
+                .iter()
+                .all(|fp| *fp != parsed_head),
+            "Kept does not read Parsed's rows"
+        );
+        let parsed = txs
+            .iter()
+            .find(|tx| tx.output().fingerprint() == parsed_head)
+            .expect("Parsed's head is still produced");
+        assert!(parsed.is_unary());
+        assert_eq!(parsed.unary_input().fingerprint(), kept_head);
+        assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 1);
+        assert!(producers_precede_readers(stratum));
     }
 
     /// Two heads with the same columns in another order cover each other;

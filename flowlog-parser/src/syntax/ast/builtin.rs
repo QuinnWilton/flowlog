@@ -65,6 +65,21 @@ impl fmt::Display for Arity {
 }
 
 impl BuiltinOperator {
+    /// Returns `true` if the built-in has no value for some arguments,
+    /// those outside the domain `flowlog_runtime::builtin` gives it. A
+    /// rule derives no row from a binding that applies one there.
+    #[must_use]
+    pub fn is_partial(self) -> bool {
+        match self {
+            BuiltinOperator::Substr | BuiltinOperator::ToNumber => true,
+            BuiltinOperator::Strlen
+            | BuiltinOperator::Ord
+            | BuiltinOperator::ToString
+            | BuiltinOperator::Cat
+            | BuiltinOperator::Hash => false,
+        }
+    }
+
     /// Surface keyword used in `.dl` source; matches the grammar token.
     #[must_use]
     pub fn keyword(self) -> &'static str {
