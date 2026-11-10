@@ -142,16 +142,17 @@ impl StratumPlanner {
 
     // --- Covered collections ---
 
-    /// Decides, for each set of collections over the same body, which
-    /// are computed and which are maps over, or aliases of, a computed
-    /// one that holds every row they do. Sets are taken largest body first, so what a set must provide
-    /// to the rest of the plan is settled before the set is decided: a
-    /// collection is needed when a relation unions it or a transformation
-    /// outside its set reads it, and a collection nothing needs is left
-    /// for `drop_unread`, its inputs losing a reader at once. A prelude is
-    /// computed already and takes part only as a server. Collections with
-    /// the same body have the same mutability, so a server never changes
-    /// what a reader receives (see `docs/design/mutability.md`).
+    /// Decides, for each set of collections over the same body, which are
+    /// computed and which are maps over, or aliases of, a computed one that
+    /// holds every row they do. Sets are taken largest body first, so what
+    /// a set must provide to the rest of the plan is settled before the set
+    /// is decided: a collection is needed when a relation unions it or a
+    /// transformation outside its set reads it, and a collection nothing
+    /// needs is left for `drop_unread`, its inputs losing a reader at once.
+    /// A prelude is computed already and takes part only as a server.
+    /// Collections with the same body have the same mutability, so a server
+    /// never changes what a reader receives (see
+    /// `docs/design/mutability.md`).
     ///
     /// A keyed output is the shape a join or an aggregate reads. A server
     /// whose joins and aggregates are all served here is read by maps
@@ -352,10 +353,10 @@ impl StratumPlanner {
     /// The cheapest way to provide the needed members of one body group:
     /// which members to compute and, for each needed member left out, the
     /// computed member serving it. A computed member keeps the members it
-    /// reads computed, no member is served by one that is computed from
-    /// it, however far up, and a prelude is computed in every choice: it
-    /// is paid for already, so it weighs the same in each and never
-    /// decides between them. Cost is joins computed, then maps (computed maps and
+    /// reads computed, no member is served by one that is computed from it,
+    /// however far up, and a prelude is computed in every choice: it is
+    /// paid for already, so it weighs the same in each and never decides
+    /// between them. Cost is joins computed, then maps (computed maps and
     /// served members alike), then members served rather than kept, then
     /// the width of the servers read, then the earliest members; exact up
     /// to [`EXACT_COVER_LIMIT`] members of this stratum in the group,

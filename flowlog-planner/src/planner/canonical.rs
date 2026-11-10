@@ -778,7 +778,8 @@ impl CanonicalForm {
 // =============================================================================
 impl CanonicalForm {
     /// A hash of everything but the outputs and the guards, equal for
-    /// forms with the same body; [`Self::same_body`] tells a collision from a match.
+    /// forms with the same body; [`Self::same_body`] tells a collision
+    /// from a match.
     pub(crate) fn body_hash(&self) -> u64 {
         // Bodies come from the program, never from an adversary, and a
         // collision only costs a `same_body` comparison, so FxHasher's
