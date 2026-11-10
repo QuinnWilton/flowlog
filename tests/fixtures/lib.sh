@@ -66,11 +66,15 @@ stage_fixture() {
         (( incremental )) && cp "$test_dir"/data/* "$crate/"
     fi
     # Sibling directories other than data/ and expected/ hold `.include`
-    # sources; copy them so relative includes resolve.
+    # sources; copy them so relative includes resolve. Without its trailing
+    # slash, so BSD `cp` copies the directory as GNU's does: given
+    # `lib/`, it copies the directory's files into the crate's root, where
+    # the next fixture's staging leaves them and its synthesized `main.rs`
+    # reads their `.output`s as its own.
     for sibling in "$test_dir"/*/; do
         case "$(basename "$sibling")" in
             data|expected) ;;
-            *) cp -r "$sibling" "$crate/" ;;
+            *) cp -r "${sibling%/}" "$crate/" ;;
         esac
     done
 }
