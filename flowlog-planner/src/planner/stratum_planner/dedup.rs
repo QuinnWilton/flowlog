@@ -163,8 +163,34 @@ impl StratumPlanner {
                 }
             }
         }
+        // The transformations reading each fingerprint. A stratum merges
+        // a collection for most of its rules, and each merge moves only
+        // the readers of the one it drops: finding them by a pass over
+        // every transformation made the merges quadratic in the stratum.
+        let mut readers: HashMap<u64, Vec<usize>> = HashMap::default();
+        for (reader, tx) in self.transformations.iter().enumerate() {
+            for input in tx.input_fingerprints() {
+                readers.entry(input).or_default().push(reader);
+            }
+        }
         for (later, earlier) in &merges {
-            self.alias(*later, earlier);
+            let from = self.transformations[*later].output().fingerprint();
+            trace!(
+                "[dedup] {} is {}",
+                self.transformations[*later].output(),
+                earlier
+            );
+            // The moved readers read `earlier` from here on, which a later
+            // merge may drop in turn.
+            let moved = readers.remove(&from).unwrap_or_default();
+            for &reader in &moved {
+                self.transformations[reader].swap_input(from, earlier);
+            }
+            readers
+                .entry(earlier.fingerprint())
+                .or_default()
+                .extend(moved);
+            self.rebind(from, earlier);
         }
         let merged: HashSet<usize> = merges.iter().map(|&(later, _)| later).collect();
         let mut index = 0;
@@ -189,6 +215,12 @@ impl StratumPlanner {
         for tx in &mut self.transformations {
             tx.swap_input(from, earlier);
         }
+        self.rebind(from, earlier);
+    }
+
+    /// Makes every relation that unions the collection `from` union
+    /// `earlier` once instead.
+    fn rebind(&mut self, from: u64, earlier: &Arc<Collection>) {
         for binding in self.relation_bindings.values_mut() {
             if binding.inputs.contains(&from) {
                 binding.inputs.retain(|fp| *fp != from);
