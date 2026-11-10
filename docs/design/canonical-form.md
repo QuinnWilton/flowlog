@@ -121,7 +121,12 @@ sides swapped, and `=` is symmetric.
 
 **Step 3, labeling.** Each candidate is a bijective renaming of atom
 indices with the valuation renamed to match, so all candidates have the
-same denotation; taking the smallest picks one of them.
+same denotation; taking the smallest picks one of them. A form with many
+candidates is not spelled under each: `LabelSearch` gives labels out one
+at a time and leaves a choice only when the start of its spelling that no
+later choice changes is already larger than another's, so it returns the
+same smallest candidate, and a comparison it gets wrong could only return
+another candidate of the same denotation.
 
 **Step 4, representatives.** A column is replaced by another in the same
 class. Every `a` in the denotation makes them equal, so every expression

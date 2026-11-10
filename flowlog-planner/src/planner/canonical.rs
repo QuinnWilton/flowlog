@@ -69,6 +69,7 @@
 //! so. A recursive collection never serves a later stratum, since it holds
 //! only what its fixpoint has derived so far.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -210,16 +211,11 @@ impl AggregateForm {
             .cloned()
             .chain(probe.value.iter().cloned())
             .collect();
-        let spelled = |form: CanonicalForm| {
-            form.with_representatives()
-                .with_aliases()
-                .with_sorted_filters()
-        };
         probe
             .labelings()
             .into_iter()
-            .map(spelled)
-            .cartesian_product(groups.labelings().into_iter().map(spelled))
+            .map(CanonicalForm::spelled)
+            .cartesian_product(groups.labelings().into_iter().map(CanonicalForm::spelled))
             .map(|(mut matches, mut groups)| {
                 let mut values = matches.value.split_off(usize::from(target.is_some()));
                 let target = matches.value.pop();
@@ -901,15 +897,14 @@ impl CanonicalForm {
     fn normalized(mut self, equalities: Vec<(ArithmeticPos, ArithmeticPos)>) -> Self {
         self.fold_equalities(equalities);
         self.merge_duplicate_reads();
-        self.labelings()
-            .into_iter()
-            .map(|form| {
-                form.with_representatives()
-                    .with_aliases()
-                    .with_sorted_filters()
-            })
-            .min()
-            .expect("Planner error: labelings yields at least one form")
+        self.least_spelling()
+    }
+
+    /// Steps 4 to 6 over a labeled form.
+    fn spelled(self) -> Self {
+        self.with_representatives()
+            .with_aliases()
+            .with_sorted_filters()
     }
 
     /// Step 1: an equality between two plain columns merges their
@@ -1087,64 +1082,91 @@ impl CanonicalForm {
     /// same candidates and later spell alike. Never empty.
     ///
     /// The count is the product of the factorials of the run lengths, so
-    /// a rule reading one relation many times pays for it here.
+    /// a form reading one relation many times pays for it here.
     fn labelings(&self) -> Vec<Self> {
-        fn runs<T: Ord>(names: &[T]) -> Vec<Vec<usize>> {
-            let mut order: Vec<usize> = (0..names.len()).collect();
-            order.sort_by(|&a, &b| names[a].cmp(&names[b]));
-            order
-                .chunk_by(|&a, &b| names[a] == names[b])
-                .map(<[usize]>::to_vec)
-                .collect()
-        }
         let positive = runs(&self.atoms);
         let negative = runs(&self.negated);
-        let orders: Vec<(Vec<usize>, Vec<usize>)> = positive
+        positive
             .iter()
             .chain(&negative)
             .map(|run| run.iter().copied().permutations(run.len()))
             .multi_cartesian_product()
             .map(|parts| {
                 let (front, back) = parts.split_at(positive.len());
-                (front.concat(), back.concat())
-            })
-            .collect();
-        orders
-            .into_iter()
-            .map(|(positive, negative)| {
-                // `order[position]` is the atom moved to `position`.
-                let inverse = |order: &[usize]| {
-                    let mut label = vec![0; order.len()];
-                    for (position, &index) in order.iter().enumerate() {
-                        label[index] = position;
-                    }
-                    label
-                };
-                let (positive_label, negative_label) = (inverse(&positive), inverse(&negative));
-                let mut form = self.clone();
-                form.map_columns(&|column| {
-                    let atom = column.atom_signature();
-                    let label = if atom.is_positive() {
-                        positive_label[atom.rhs_id()]
-                    } else {
-                        negative_label[atom.rhs_id()]
-                    };
-                    AtomArgumentSignature::new(
-                        AtomSignature::new(atom.is_positive(), label),
-                        column.argument_id(),
-                    )
-                });
-                form.atoms = positive
-                    .iter()
-                    .map(|&index| self.atoms[index].clone())
-                    .collect();
-                form.negated = negative
-                    .iter()
-                    .map(|&index| self.negated[index].clone())
-                    .collect();
-                form
+                self.relabeled(&front.concat(), &back.concat())
             })
             .collect()
+    }
+
+    /// The smallest spelling any labeling of [`Self::labelings`] has.
+    ///
+    /// A form with few labelings spells each. Past
+    /// [`EXHAUSTIVE_LABELINGS`] a [`LabelSearch`] finds the same form
+    /// without spelling them all.
+    fn least_spelling(&self) -> Self {
+        let positive = runs(&self.atoms);
+        let negative = runs(&self.negated);
+        let few = positive
+            .iter()
+            .chain(&negative)
+            .flat_map(|run| 1..=run.len())
+            .try_fold(1usize, |count, factor| {
+                count
+                    .checked_mul(factor)
+                    .filter(|count| *count <= EXHAUSTIVE_LABELINGS)
+            })
+            .is_some();
+        // The search orders classes by their first member, which holds
+        // when each has a positive one: step 4 puts it first. Safety gives
+        // every class one; a form without is spelled in full.
+        let anchored = self
+            .classes
+            .iter()
+            .all(|class| class.iter().any(|c| c.atom_signature().is_positive()));
+        if few || !anchored {
+            return self
+                .labelings()
+                .into_iter()
+                .map(Self::spelled)
+                .min()
+                .expect("Planner error: labelings yields at least one form");
+        }
+        LabelSearch::new(self, [positive, negative]).least().0
+    }
+
+    /// The form with its atoms moved: `positive[position]` is the atom
+    /// moved to `position`, and `negative` the same for the negated ones.
+    fn relabeled(&self, positive: &[usize], negative: &[usize]) -> Self {
+        let inverse = |order: &[usize]| {
+            let mut label = vec![0; order.len()];
+            for (position, &index) in order.iter().enumerate() {
+                label[index] = position;
+            }
+            label
+        };
+        let (positive_label, negative_label) = (inverse(positive), inverse(negative));
+        let mut form = self.clone();
+        form.map_columns(&|column| {
+            let atom = column.atom_signature();
+            let label = if atom.is_positive() {
+                positive_label[atom.rhs_id()]
+            } else {
+                negative_label[atom.rhs_id()]
+            };
+            AtomArgumentSignature::new(
+                AtomSignature::new(atom.is_positive(), label),
+                column.argument_id(),
+            )
+        });
+        form.atoms = positive
+            .iter()
+            .map(|&index| self.atoms[index].clone())
+            .collect();
+        form.negated = negative
+            .iter()
+            .map(|&index| self.negated[index].clone())
+            .collect();
+        form
     }
 
     /// Step 4: the first member of a class stands for it wherever a column
@@ -1352,6 +1374,468 @@ impl CanonicalForm {
     }
 }
 
+/// The positions of `names` in sorted order, split into runs of equal
+/// names.
+fn runs<T: Ord>(names: &[T]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by(|&a, &b| names[a].cmp(&names[b]));
+    order
+        .chunk_by(|&a, &b| names[a] == names[b])
+        .map(<[usize]>::to_vec)
+        .collect()
+}
+
+/// The most labelings [`CanonicalForm::least_spelling`] spells one by
+/// one. Below it the search costs more than it saves: it spells a form at
+/// every choice it weighs. Picked as three reads of one relation; nothing
+/// measured separates it from its neighbours.
+const EXHAUSTIVE_LABELINGS: usize = 6;
+
+/// A member of a class, or `None` for the end of a class: the sorted
+/// classes of a spelled form read as one sequence, which compares as the
+/// classes do, since a class that is a prefix of another is the smaller.
+type ClassToken = Option<AtomArgumentSignature>;
+
+/// The classes of a spelled form as one sequence.
+fn class_tokens(classes: &[Vec<AtomArgumentSignature>]) -> Vec<ClassToken> {
+    classes
+        .iter()
+        .flat_map(|class| class.iter().copied().map(Some).chain([None]))
+        .collect()
+}
+
+/// A search for the smallest spelling among a form's labelings that does
+/// not spell them all: `A(k, 0, x), A(k, 1, y), A(k, 2, z)` and five more
+/// reads like them have 40,320 labelings, and the smallest is the one
+/// labeling the search reaches.
+///
+/// Labels are given out in increasing order, each to one of the atoms
+/// left in the run of equal names the label falls in, depth first. Each
+/// choice has a [`Settled`] part: the start of its spelling that no later
+/// choice changes. Forms compare field by field, so a choice whose
+/// settled part is larger than another's, or than that of the smallest
+/// form found, holds no smallest labeling and is left. Every other choice
+/// is walked to its end, so the result is the form the exhaustive search
+/// returns. A comparison that cannot tell leaves nothing, which costs
+/// time and never the result.
+///
+/// The search is short when the reads of a relation differ in a class, in
+/// a filter on one of their plain columns, or in the output columns that
+/// read them, and it degrades towards the exhaustive search as they
+/// become interchangeable.
+struct LabelSearch<'a> {
+    form: &'a CanonicalForm,
+    /// The runs of equal names, as atom indices in label order, positive
+    /// then negated.
+    runs: [Vec<Vec<usize>>; 2],
+    /// Per run, the atoms given its first labels, in label order. A run
+    /// of one atom is given from the start.
+    given: [Vec<Vec<usize>>; 2],
+    /// The smallest spelling a full labeling reached, with all of it as
+    /// its settled part.
+    least: Option<(CanonicalForm, Settled)>,
+    /// The full labelings reached, each spelled once.
+    reached: usize,
+}
+
+/// Where a search stands: every atom's label under one completion of the
+/// labels given, the atoms left in a run taking its remaining labels in
+/// index order.
+struct Labels {
+    /// Per polarity and atom: its label, whether the label was given,
+    /// and the first label left in its run.
+    of: [Vec<(usize, bool, usize)>; 2],
+    /// Per polarity, the atom at each label.
+    order: [Vec<usize>; 2],
+}
+
+/// The start of the spelling shared by every labeling that extends the
+/// labels a search has given: a prefix of each field in the order forms
+/// compare by, a later field settled only once the fields before it are
+/// whole.
+struct Settled {
+    classes: Vec<ClassToken>,
+    classes_whole: bool,
+    filters: Vec<ComparisonExprPos>,
+    filters_whole: bool,
+    /// The key columns, then the value columns.
+    columns: Vec<ArithmeticPos>,
+    /// The least the first column not settled can be, when it is a plain
+    /// column.
+    floor: Option<ArithmeticPos>,
+}
+
+impl Settled {
+    /// Every field of a spelled form.
+    fn whole(form: &CanonicalForm) -> Self {
+        Self {
+            classes: class_tokens(&form.classes),
+            classes_whole: true,
+            filters: form.filters.clone(),
+            filters_whole: true,
+            columns: form.key.iter().chain(&form.value).cloned().collect(),
+            floor: None,
+        }
+    }
+
+    /// How every labeling under `self` compares with every labeling under
+    /// `other`, or `None` when the settled parts do not decide it.
+    fn compare(&self, other: &Self) -> Option<Ordering> {
+        fn differ<T: Ord>(ours: &[T], theirs: &[T]) -> Option<Ordering> {
+            ours.iter()
+                .zip(theirs)
+                .map(|(ours, theirs)| ours.cmp(theirs))
+                .find(|order| order.is_ne())
+        }
+        if let Some(order) = differ(&self.classes, &other.classes) {
+            return Some(order);
+        }
+        if !(self.classes_whole && other.classes_whole) {
+            return None;
+        }
+        if let Some(order) = differ(&self.filters, &other.filters) {
+            return Some(order);
+        }
+        // A whole list that is the start of another, settled or not, is
+        // the smaller: filters are only ever added to a settled start.
+        let lengths = self.filters.len().cmp(&other.filters.len());
+        match (self.filters_whole, other.filters_whole) {
+            (true, true) if lengths.is_ne() => return Some(lengths),
+            (true, true) => {}
+            (true, false) if lengths.is_lt() => return Some(Ordering::Less),
+            (false, true) if lengths.is_gt() => return Some(Ordering::Greater),
+            (true, false) | (false, true) | (false, false) => return None,
+        }
+        if let Some(order) = differ(&self.columns, &other.columns) {
+            return Some(order);
+        }
+        let above = |floor: &Option<ArithmeticPos>, settled: &[ArithmeticPos], at: usize| {
+            floor
+                .as_ref()
+                .zip(settled.get(at))
+                .is_some_and(|(floor, column)| floor > column)
+        };
+        if above(&self.floor, &other.columns, self.columns.len()) {
+            return Some(Ordering::Greater);
+        }
+        if above(&other.floor, &self.columns, other.columns.len()) {
+            return Some(Ordering::Less);
+        }
+        None
+    }
+}
+
+impl<'a> LabelSearch<'a> {
+    fn new(form: &'a CanonicalForm, runs: [Vec<Vec<usize>>; 2]) -> Self {
+        let given = runs.each_ref().map(|runs| {
+            runs.iter()
+                .map(|run| match run[..] {
+                    [only] => vec![only],
+                    _ => Vec::with_capacity(run.len()),
+                })
+                .collect()
+        });
+        Self {
+            form,
+            runs,
+            given,
+            least: None,
+            reached: 0,
+        }
+    }
+
+    /// The smallest spelling among the form's labelings, and how many of
+    /// them the search reached.
+    fn least(mut self) -> (CanonicalForm, usize) {
+        self.descend();
+        let (least, _) = self
+            .least
+            .expect("Planner error: a search reaches at least one labeling");
+        (least, self.reached)
+    }
+
+    /// Extends the labeling by every choice for the next label that may
+    /// hold the smallest spelling.
+    fn descend(&mut self) {
+        let next = (0..2)
+            .flat_map(|polarity| (0..self.runs[polarity].len()).map(move |run| (polarity, run)))
+            .find(|&(polarity, run)| {
+                self.given[polarity][run].len() < self.runs[polarity][run].len()
+            });
+        let Some((polarity, run)) = next else {
+            let labels = self.labels();
+            let form = self
+                .form
+                .relabeled(&labels.order[0], &labels.order[1])
+                .spelled();
+            self.reached += 1;
+            if self.least.as_ref().is_none_or(|(least, _)| form < *least) {
+                let settled = Settled::whole(&form);
+                self.least = Some((form, settled));
+            }
+            return;
+        };
+        let left: Vec<usize> = self.runs[polarity][run]
+            .iter()
+            .copied()
+            .filter(|atom| !self.given[polarity][run].contains(atom))
+            .collect();
+        // The last atom of a run has no rival, and its settled part would
+        // cost a spelling to find.
+        if let [only] = left[..] {
+            self.given[polarity][run].push(only);
+            self.descend();
+            self.given[polarity][run].pop();
+            return;
+        }
+        let choices: Vec<Settled> = left
+            .iter()
+            .map(|&atom| {
+                self.given[polarity][run].push(atom);
+                let settled = self.settled();
+                self.given[polarity][run].pop();
+                settled
+            })
+            .collect();
+        for (&atom, settled) in left.iter().zip(&choices) {
+            let beaten = choices
+                .iter()
+                .any(|other| other.compare(settled) == Some(Ordering::Less))
+                || self
+                    .least
+                    .as_ref()
+                    .is_some_and(|(_, least)| settled.compare(least) == Some(Ordering::Greater));
+            if beaten {
+                continue;
+            }
+            self.given[polarity][run].push(atom);
+            self.descend();
+            self.given[polarity][run].pop();
+        }
+    }
+
+    fn labels(&self) -> Labels {
+        let mut of = [0, 1].map(|polarity| {
+            let atoms: usize = self.runs[polarity].iter().map(Vec::len).sum();
+            vec![(0, false, 0); atoms]
+        });
+        let mut order = of.each_ref().map(|labels| vec![0; labels.len()]);
+        for polarity in 0..2 {
+            let mut next = 0;
+            for (run, given) in self.runs[polarity].iter().zip(&self.given[polarity]) {
+                let first_left = next + given.len();
+                let left = run.iter().filter(|atom| !given.contains(atom));
+                for (label, &atom) in (next..).zip(given.iter().chain(left)) {
+                    of[polarity][atom] = (label, label < first_left, first_left);
+                    order[polarity][label] = atom;
+                }
+                next += run.len();
+            }
+        }
+        Labels { of, order }
+    }
+
+    /// The settled part of the labels given.
+    fn settled(&self) -> Settled {
+        let labels = self.labels();
+        let (classes, classes_whole) = self.settled_classes(&labels);
+        let mut settled = Settled {
+            classes,
+            classes_whole,
+            filters: Vec::new(),
+            filters_whole: false,
+            columns: Vec::new(),
+            floor: None,
+        };
+        if !classes_whole {
+            return settled;
+        }
+
+        // The classes are those of every labeling below, so steps 4 and 5
+        // over one of them spell every expression that reads only settled
+        // columns as each will. A column is settled when its atom's label
+        // was given, or when it stands for a class, whose members are
+        // settled as a whole.
+        let spelled = self
+            .form
+            .relabeled(&labels.order[0], &labels.order[1])
+            .with_representatives()
+            .with_aliases();
+        let open = |column: &AtomArgumentSignature| {
+            let atom = column.atom_signature();
+            let polarity = usize::from(!atom.is_positive());
+            let (_, given, _) = labels.of[polarity][labels.order[polarity][atom.rhs_id()]];
+            !given && !spelled.classes.iter().any(|class| class[0] == *column)
+        };
+        let reads_open = |expr: &ArithmeticPos| expr.signatures().into_iter().any(open);
+        // The least a plain open column can be: the same argument of the
+        // first label left in its run.
+        let floor = |expr: &ArithmeticPos| {
+            let column = expr.plain_var().filter(|column| open(column))?;
+            let atom = column.atom_signature();
+            let polarity = usize::from(!atom.is_positive());
+            let (_, _, first_left) = labels.of[polarity][labels.order[polarity][atom.rhs_id()]];
+            Some(ArithmeticPos::from_var_signature(
+                AtomArgumentSignature::new(
+                    AtomSignature::new(atom.is_positive(), first_left),
+                    column.argument_id(),
+                ),
+            ))
+        };
+        // An alias whose column is open may rewrite a settled expression
+        // into a column no one knows yet: nothing past the classes is
+        // settled then.
+        let aliased_by_open = spelled
+            .filters
+            .iter()
+            .filter_map(CanonicalForm::alias_of)
+            .any(|(computed, column)| open(&column) && !reads_open(computed));
+        if aliased_by_open {
+            return settled;
+        }
+
+        // Filters: the settled ones that sort before every open one are
+        // the start of the sorted list. An open filter sorts by its left
+        // side first, so one whose left side is settled or a plain column
+        // has a least place; any other may land anywhere.
+        let (unsettled, mut filters): (Vec<_>, Vec<_>) = spelled
+            .filters
+            .iter()
+            .partition(|filter| reads_open(filter.left()) || reads_open(filter.right()));
+        filters.sort_unstable();
+        filters.dedup();
+        let floors: Option<Vec<ArithmeticPos>> = unsettled
+            .iter()
+            .map(|filter| {
+                if reads_open(filter.left()) {
+                    floor(filter.left())
+                } else {
+                    Some(filter.left().clone())
+                }
+            })
+            .collect();
+        let Some(floors) = floors else {
+            return settled;
+        };
+        settled.filters = filters
+            .into_iter()
+            .take_while(|filter| floors.iter().all(|floor| filter.left() < floor))
+            .cloned()
+            .collect();
+        settled.filters_whole = unsettled.is_empty();
+        if !settled.filters_whole {
+            return settled;
+        }
+
+        // Key and value columns, in place.
+        for column in spelled.key.iter().chain(&spelled.value) {
+            if reads_open(column) {
+                settled.floor = floor(column);
+                break;
+            }
+            settled.columns.push(column.clone());
+        }
+        settled
+    }
+
+    /// The start of the classes' spelling that every labeling extending
+    /// the labels given shares, as tokens, and whether it is the whole.
+    ///
+    /// Step 4 sorts a class's members positive first, then by label, and
+    /// the classes by their first member. A member whose atom has no
+    /// label yet is known all the same when every atom left in its run is
+    /// in the class by the same arguments: the labels left go to them
+    /// whichever takes which. Otherwise the class is known up to the
+    /// first label left in that run, and a class with nothing known
+    /// before that point starts no earlier than it.
+    fn settled_classes(&self, labels: &Labels) -> (Vec<ClassToken>, bool) {
+        let rank =
+            |column: &AtomArgumentSignature| (!column.atom_signature().is_positive(), *column);
+        // Classes whose first member is known: their known start, and
+        // whether that is all of them.
+        let mut started: Vec<(Vec<AtomArgumentSignature>, bool)> = Vec::new();
+        // The least first member of the classes with none known.
+        let mut unstarted: Option<AtomArgumentSignature> = None;
+        for class in &self.form.classes {
+            let mut known: Vec<AtomArgumentSignature> = Vec::with_capacity(class.len());
+            // Arguments in the class per atom left, by polarity and run.
+            let mut left: BTreeMap<(usize, usize), BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
+            for column in class {
+                let atom = column.atom_signature();
+                let polarity = usize::from(!atom.is_positive());
+                let (label, given, first_left) = labels.of[polarity][atom.rhs_id()];
+                if given {
+                    known.push(AtomArgumentSignature::new(
+                        AtomSignature::new(atom.is_positive(), label),
+                        column.argument_id(),
+                    ));
+                } else {
+                    left.entry((polarity, first_left))
+                        .or_default()
+                        .entry(atom.rhs_id())
+                        .or_default()
+                        .push(column.argument_id());
+                }
+            }
+            let mut hole: Option<AtomArgumentSignature> = None;
+            for ((polarity, first_left), mut atoms) in left {
+                let run = self.runs[polarity]
+                    .iter()
+                    .zip(&self.given[polarity])
+                    .find(|(run, _)| run.contains(atoms.keys().next().expect("an atom left")))
+                    .map(|(run, given)| run.len() - given.len())
+                    .expect("Planner error: an atom lies in a run");
+                for arguments in atoms.values_mut() {
+                    arguments.sort_unstable();
+                }
+                let arguments = atoms.values().next().expect("an atom left");
+                if atoms.len() == run && atoms.values().all(|other| other == arguments) {
+                    known.extend((first_left..first_left + run).flat_map(|label| {
+                        arguments.iter().map(move |&argument| {
+                            AtomArgumentSignature::new(
+                                AtomSignature::new(polarity == 0, label),
+                                argument,
+                            )
+                        })
+                    }));
+                } else {
+                    let from = AtomArgumentSignature::new(
+                        AtomSignature::new(polarity == 0, first_left),
+                        0,
+                    );
+                    if hole.is_none_or(|hole| rank(&from) < rank(&hole)) {
+                        hole = Some(from);
+                    }
+                }
+            }
+            known.sort_unstable_by_key(rank);
+            if let Some(hole) = hole {
+                known.retain(|column| rank(column) < rank(&hole));
+            }
+            match (known.is_empty(), hole) {
+                (false, _) => started.push((known, hole.is_none())),
+                (true, Some(hole)) => {
+                    unstarted = Some(unstarted.map_or(hole, |least| least.min(hole)));
+                }
+                (true, None) => unreachable!("Planner error: a class has members"),
+            }
+        }
+        started.sort_unstable();
+        let mut tokens = Vec::new();
+        for (known, whole) in started {
+            if unstarted.is_some_and(|least| known[0] >= least) {
+                return (tokens, false);
+            }
+            tokens.extend(known.into_iter().map(Some));
+            if !whole {
+                return (tokens, false);
+            }
+            tokens.push(None);
+        }
+        (tokens, unstarted.is_none())
+    }
+}
+
 // =============================================================================
 // Display
 // =============================================================================
@@ -1426,6 +1910,7 @@ mod tests {
     use flowlog_parser::ArithmeticOperator;
     use flowlog_parser::Constant;
     use flowlog_parser::DataType;
+    use rstest::rstest;
 
     use super::*;
     use crate::catalog::JoinPredicates;
@@ -2638,5 +3123,116 @@ mod tests {
             head_form(&pp, "out"),
             "atoms(mk, val) not() eq() where(1.0 = (0.0).0) key() value(1.0, 1.1)"
         );
+    }
+
+    // The labeling search against the exhaustive one.
+
+    /// Every form `source` plans that has several labelings, in up to
+    /// `scrambles` of those labelings each, searched: the smallest
+    /// spelling the search found beside the one spelling every labeling
+    /// finds, and the labelings the search reached.
+    fn searched(source: &str, scrambles: usize) -> Vec<(CanonicalForm, CanonicalForm, usize)> {
+        let pp = program_planner(source);
+        let forms: BTreeSet<&CanonicalForm> = pp
+            .strata()
+            .iter()
+            .flat_map(|stratum| {
+                stratum
+                    .non_recursive_transformations()
+                    .iter()
+                    .chain(stratum.recursive_transformations())
+            })
+            .map(|tx| tx.output().canonical())
+            .collect();
+        let mut results = Vec::new();
+        for form in forms {
+            let labelings = form.labelings();
+            if labelings.len() == 1 {
+                continue;
+            }
+            let exhaustive = labelings
+                .iter()
+                .cloned()
+                .map(CanonicalForm::spelled)
+                .min()
+                .unwrap();
+            let step = labelings.len().div_ceil(scrambles);
+            for scrambled in labelings.iter().step_by(step) {
+                let runs = [runs(&scrambled.atoms), runs(&scrambled.negated)];
+                let (found, reached) = LabelSearch::new(scrambled, runs).least();
+                results.push((found, exhaustive.clone(), reached));
+            }
+        }
+        assert!(!results.is_empty(), "the program repeats a read somewhere");
+        results
+    }
+
+    const READS: &str = "\
+        .decl A(k: int32, i: int32, v: int32)\n\
+        .decl E(x: int32, y: int32)\n\
+        .decl N(x: int32, y: int32)\n\
+        .decl V(x: int32)\n\
+        .type P = (a: int32, b: int32)\n\
+        .decl M(c: P)\n\
+        .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+        .input E(IO=\"file\", filename=\"E.csv\", delimiter=\",\")\n\
+        .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
+        .input V(IO=\"file\", filename=\"V.csv\", delimiter=\",\")\n\
+        M(c) :- E(a, b), c = (a, b).\n";
+
+    /// From whichever labeling it starts, the search returns the form the
+    /// exhaustive search does: reads told apart by a constant, by their
+    /// place in a chain, by the output columns alone, by nothing (a
+    /// cycle), under negations of one relation, by comparisons, by
+    /// computed equalities, and by the tuples they are taken apart from.
+    #[rstest]
+    #[case::constants("Out(k, a, b, c, d) :- A(k, 0, a), A(k, 1, b), A(k, 2, c), A(k, 3, d).")]
+    #[case::chain("Out(a, e) :- E(a, b), E(b, c), E(c, d), E(d, e).")]
+    #[case::outputs("Out(k, a, b, c, d) :- E(k, a), E(k, b), E(k, c), E(k, d), a != b.")]
+    #[case::cycle("Out(a) :- E(a, b), E(b, c), E(c, d), E(d, a).")]
+    #[case::negations(
+        "Out(a, d) :- E(a, b), E(b, c), E(c, d), !N(a, b), !N(b, c), !N(c, d), !N(d, 7)."
+    )]
+    #[case::comparisons("Out(a, b, c, d) :- V(a), V(b), V(c), V(d), a < b, b < c, c < d.")]
+    #[case::computed("Out(a, b, c, d) :- V(a), V(b), V(c), V(d), a + 1 = b, b + 1 = c, c + 2 = d.")]
+    #[case::tuples(
+        "Out(u, v, w) :- M(c), M(d), M(e), V(u), V(v), V(w), c = (u, v), d = (v, w), \
+         e = (w, u)."
+    )]
+    #[case::two_runs(
+        "Out(k, a, b, x, y) :- A(k, 0, a), A(k, 1, b), A(k, 2, _), E(a, x), E(b, y), \
+         E(x, y), E(y, k)."
+    )]
+    fn the_search_returns_the_exhaustive_spelling_from_every_labeling(#[case] rule: &str) {
+        let source = format!("{READS}.decl Out{}\n.output Out\n{rule}\n", head_of(rule));
+        for (found, exhaustive, _) in searched(&source, usize::MAX) {
+            assert_eq!(found, exhaustive);
+        }
+    }
+
+    /// The declaration of `Out` a rule's head asks for: one `int32` column
+    /// per argument.
+    fn head_of(rule: &str) -> String {
+        let arguments = rule[..rule.find(')').unwrap()].matches(',').count() + 1;
+        let columns: Vec<String> = (0..arguments).map(|i| format!("c{i}: int32")).collect();
+        format!("({})", columns.join(", "))
+    }
+
+    /// Eight reads under one key, told apart by a constant each, have
+    /// 40,320 labelings. The search settles a label at a time on the read
+    /// with the smallest constant left, and reaches one labeling.
+    #[test]
+    fn reads_a_constant_tells_apart_are_labeled_without_trying_every_order() {
+        let reads: Vec<String> = (0..8).map(|i| format!("A(k, {i}, v{i})")).collect();
+        let values: Vec<String> = (0..8).map(|i| format!("v{i}")).collect();
+        let rule = format!("Out(k, {}) :- {}.", values.join(", "), reads.join(", "));
+        let source = format!("{READS}.decl Out{}\n.output Out\n{rule}\n", head_of(&rule));
+
+        let searched = searched(&source, 16);
+
+        for (found, exhaustive, reached) in &searched {
+            assert_eq!(found, exhaustive);
+            assert_eq!(*reached, 1);
+        }
     }
 }
