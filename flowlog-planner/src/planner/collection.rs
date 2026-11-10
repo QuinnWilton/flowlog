@@ -91,6 +91,15 @@ impl Collection {
 
     /// This collection held as rows: the same columns, keys first, with no
     /// key. The fingerprint stays, since the rows are the same plan node.
+    /// This collection under the fingerprint `fingerprint`: the same rows
+    /// in the same shape, as another node of the plan.
+    pub(crate) fn renamed(&self, fingerprint: u64) -> Self {
+        Self {
+            fingerprint,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn unkeyed(&self) -> Self {
         let layout = &self.kv_layout;
         Self {

@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use flowlog_common::collections::HashMap;
 use flowlog_common::collections::HashSet;
+use flowlog_common::compute_fp;
 use tracing::trace;
 
 use crate::planner::ArithmeticArgument;
@@ -62,6 +63,7 @@ impl StratumPlanner {
             .flat_map(|planner| planner.transformations())
             .cloned()
             .collect();
+        self.rename_reshaped(preludes);
         self.merge_equal(preludes);
         self.cover_bodies(preludes)?;
         self.drop_unread();
@@ -74,6 +76,63 @@ impl StratumPlanner {
         match index.checked_sub(preludes.len()) {
             Some(own) => &self.transformations[own],
             None => &preludes[index],
+        }
+    }
+
+    // --- Reshaped collections ---
+
+    /// Gives each of this stratum's collections that an earlier stratum
+    /// holds in another shape a fingerprint of its own, and points its
+    /// readers and the relation it feeds at the new one.
+    ///
+    /// A fingerprint names how a collection was built, and two strata
+    /// build the arrangement of one relation alike. Where the earlier
+    /// stratum went on to hold its copy as rows, still under that
+    /// fingerprint ([`Transformation::unkeyed`]), this stratum's keyed
+    /// copy is another collection of the same name: it cannot merge with
+    /// rows, and a map this stratum then places over the earlier rows
+    /// would name both. The earlier one is computed already and keeps the
+    /// name. Every stratum derives the same new fingerprint, so the keyed
+    /// copies of later strata still merge with each other.
+    fn rename_reshaped(&mut self, preludes: &[Transformation]) {
+        let mut shapes: HashMap<u64, HashSet<bool>> = HashMap::default();
+        for tx in preludes {
+            shapes
+                .entry(tx.output().fingerprint())
+                .or_default()
+                .insert(tx.need_arrange());
+        }
+        for index in 0..self.transformations.len() {
+            let from = self.transformations[index].output().fingerprint();
+            let arranged = self.transformations[index].need_arrange();
+            // A renamed collection may meet an earlier stratum's renamed
+            // one, itself held as rows since: it is renamed again.
+            let mut to = from;
+            while shapes
+                .get(&to)
+                .is_some_and(|held| !held.contains(&arranged))
+            {
+                to = compute_fp((to, "reshaped"));
+            }
+            if to == from {
+                continue;
+            }
+            let renamed = Arc::new(self.transformations[index].output().renamed(to));
+            trace!(
+                "[dedup] {} is held in another shape already: renamed",
+                self.transformations[index].output()
+            );
+            self.transformations[index].set_output(Arc::clone(&renamed));
+            for tx in &mut self.transformations {
+                tx.swap_input(from, &renamed);
+            }
+            for binding in self.relation_bindings.values_mut() {
+                for input in &mut binding.inputs {
+                    if *input == from {
+                        *input = to;
+                    }
+                }
+            }
         }
     }
 
@@ -779,6 +838,7 @@ fn greedy_cover(
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::collections::HashMap;
     use flowlog_common::collections::HashSet;
     use flowlog_common::compute_fp;
 
@@ -1475,6 +1535,46 @@ mod tests {
             "the two joins and the semijoin are all computed"
         );
         assert!(producers_precede_readers(stratum));
+    }
+
+    /// `N`'s rule and `Out`'s both arrange `B` by `z`, under one
+    /// fingerprint. `N`'s stratum goes on to hold its copy as rows, so
+    /// `Out`'s keyed copy is another collection: it takes a fingerprint of
+    /// its own, and what `Out`'s stratum reads under the old one is the
+    /// earlier rows alone, in their shape.
+    #[test]
+    fn a_collection_an_earlier_stratum_holds_in_another_shape_is_renamed() {
+        let pp = program_planner(
+            "\
+            .decl A(x: int32)\n\
+            .decl B(x: int64, y: string)\n\
+            .decl N(x: int32, y: int64, z: string)\n\
+            .decl Out(x: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            N(-1, y, z) :- B(_, z), B(y, z).\n\
+            Out(x) :- A(x), B(y, z), B(_, z), !N(x, y, z).\n",
+        );
+        let [earlier, later] = pp.strata() else {
+            panic!("N's stratum, then Out's");
+        };
+        let shapes: HashMap<u64, (usize, usize)> = earlier
+            .non_recursive_transformations()
+            .iter()
+            .map(|tx| (tx.output().fingerprint(), tx.output().arity()))
+            .collect();
+
+        for tx in later.non_recursive_transformations() {
+            let output = tx.output();
+            assert!(
+                shapes
+                    .get(&output.fingerprint())
+                    .is_none_or(|shape| *shape == output.arity()),
+                "{output} has the fingerprint of an earlier collection of another shape"
+            );
+        }
+        assert!(producers_precede_readers(later));
     }
 
     /// Past `EXACT_COVER_LIMIT` members the greedy cover picks the

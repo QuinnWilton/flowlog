@@ -526,6 +526,24 @@ impl Transformation {
         }
     }
 
+    /// Makes `to` this transformation's output. `to` must lay out the
+    /// columns the output it replaces does, as the flow keeps writing
+    /// them.
+    pub(crate) fn set_output(&mut self, to: Arc<Collection>) {
+        match self {
+            Self::RowToRow { output, .. }
+            | Self::RowToKv { output, .. }
+            | Self::KvToRow { output, .. }
+            | Self::KvToKv { output, .. }
+            | Self::JnToRow { output, .. }
+            | Self::JnToKv { output, .. }
+            | Self::NJnToRow { output, .. }
+            | Self::NJnToKv { output, .. }
+            | Self::AggToRow { output, .. }
+            | Self::AggToKv { output, .. } => *output = to,
+        }
+    }
+
     /// This transformation with its keyed output held as rows, the key
     /// columns first, under the same fingerprint. A row output is
     /// returned as it is.

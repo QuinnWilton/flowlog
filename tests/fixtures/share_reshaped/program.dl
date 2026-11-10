@@ -1,0 +1,21 @@
+// ============================================================================
+// Suite   : share_reshaped
+// Feature : a collection one stratum arranges and an earlier stratum holds
+//           as rows is two collections, each read in its own shape
+// Covers  : two strata that both arrange `B` by its second column; the
+//           first is left holding its copy as rows, and the second, whose
+//           join is served from those rows, still arranges its own
+// ============================================================================
+
+.decl A(x: int32)
+.input A(IO="file", filename="A.csv", delimiter=",")
+
+.decl B(x: int64, y: symbol)
+.input B(IO="file", filename="B.csv", delimiter=",")
+
+.decl N(x: int32, y: int64, z: symbol)
+N(-1, y, z) :- B(_, z), B(y, z).
+
+.decl Out(x: int32)
+Out(x) :- A(x), B(y, z), B(_, z), !N(x, y, z).
+.output Out
