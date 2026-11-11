@@ -1,0 +1,6 @@
+zero,0.0,0.0
+negative_zero,-0.0,-0.0
+half,-0.5,0.5
+nan,NaN,NaN
+low,-inf,-inf
+big,1e21,16777216

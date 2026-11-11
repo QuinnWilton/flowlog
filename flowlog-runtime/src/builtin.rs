@@ -7,6 +7,8 @@
 //! `to_float` and `ftoi` are the only ways from one numeric type to
 //! another: `as` casts within one primitive, and arithmetic takes operands
 //! of one type.
+//!
+//! [`ToText`] is `to_string`'s text of each column type.
 
 use ordered_float::OrderedFloat;
 
@@ -30,6 +32,46 @@ pub fn to_number_defined(text: &str) -> bool {
 pub fn substr_defined(text: &str, start: i32, len: i32) -> bool {
     len >= 0 && usize::try_from(start).is_ok_and(|start| start <= text.chars().count())
 }
+
+/// A value `to_string` writes: an integer of any width, a float of
+/// either, or a bool.
+pub trait ToText {
+    /// The value's text, as Rust writes it, except that a float's zero
+    /// is `0` whatever its sign. The two zeros are one value to every
+    /// comparison, join and `hash`, and one value has one text: a rule
+    /// would otherwise tell them apart by `to_string` alone.
+    fn to_text(&self) -> String;
+}
+
+macro_rules! display_to_text {
+    ($($ty:ty),*) => {$(
+        impl ToText for $ty {
+            #[inline]
+            fn to_text(&self) -> String {
+                self.to_string()
+            }
+        }
+    )*};
+}
+
+display_to_text!(i8, i16, i32, i64, u8, u16, u32, u64, bool);
+
+macro_rules! float_to_text {
+    ($($ty:ty),*) => {$(
+        impl ToText for OrderedFloat<$ty> {
+            #[inline]
+            fn to_text(&self) -> String {
+                if self.0 == 0.0 {
+                    String::from("0")
+                } else {
+                    self.0.to_string()
+                }
+            }
+        }
+    )*};
+}
+
+float_to_text!(f32, f64);
 
 /// Returns the `f64` that `text` spells, or `None` where `to_float(text)`
 /// has no value. `text` is an optional `+` or `-`, ASCII digits, an
@@ -319,5 +361,21 @@ mod tests {
         assert_eq!(OrderedFloat(-2.5_f32).ftoi(), -2);
         assert!(!OrderedFloat(2_147_483_648.0_f32).ftoi_defined());
         assert!(!OrderedFloat(f32::NAN).ftoi_defined());
+    }
+    /// A float's two zeros are one value and have one text; every other
+    /// value is written as Rust writes it.
+    #[test]
+    fn to_text_writes_either_zero_as_zero() {
+        assert_eq!(OrderedFloat(-0.0_f64).to_text(), "0");
+        assert_eq!(OrderedFloat(0.0_f64).to_text(), "0");
+        assert_eq!(OrderedFloat(-0.0_f32).to_text(), "0");
+        assert_eq!(OrderedFloat(-0.5_f64).to_text(), "-0.5");
+        assert_eq!(OrderedFloat(0.1_f32).to_text(), "0.1");
+        assert_eq!(OrderedFloat(1e21_f64).to_text(), "1000000000000000000000");
+        assert_eq!(OrderedFloat(f64::NAN).to_text(), "NaN");
+        assert_eq!(OrderedFloat(f64::NEG_INFINITY).to_text(), "-inf");
+        assert_eq!((-7_i8).to_text(), "-7");
+        assert_eq!(u64::MAX.to_text(), "18446744073709551615");
+        assert_eq!(true.to_text(), "true");
     }
 }

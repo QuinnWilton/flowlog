@@ -1,0 +1,6 @@
+big	1000000000000000000000	16777216
+half	-0.5	0.5
+low	-inf	-inf
+nan	NaN	NaN
+negative_zero	0	0
+zero	0	0

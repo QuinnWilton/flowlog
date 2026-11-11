@@ -24,7 +24,7 @@
 //! | [`limit`] | Row budgets (`.limitsize`) and the stop they cause |
 //! | [`operators`] | Named dataflow operators used by generated rules |
 //! | [`arith`] | Arithmetic operators whose semantics FlowLog defines itself |
-//! | [`builtin`] | Where the partial built-in functions are defined |
+//! | [`builtin`] | The built-in functions' domains, conversions and text |
 //! | [`hash`] | The ids `hash` gives a sequence of values |
 //! | [`time`] | Engine and loop timestamps |
 //! | [`txn`] | Transaction state types shared with incremental drivers |

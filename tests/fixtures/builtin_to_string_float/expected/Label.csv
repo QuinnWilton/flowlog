@@ -1,0 +1,6 @@
+big=1000000000000000000000
+half=-0.5
+low=-inf
+nan=NaN
+negative_zero=0
+zero=0

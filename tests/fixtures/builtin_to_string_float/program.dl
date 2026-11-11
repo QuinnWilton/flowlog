@@ -1,0 +1,33 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_to_string_float
+// Feature : `to_string` of a float: the shortest decimal that reads back
+//           as it, with one text for the two zeros, which are one value
+// Covers  : both widths, a zero of either sign read from a file and one
+//           computed (`-0.5 * 0.0`), a NaN and an infinity, a magnitude
+//           past where other notations switch to an exponent, the text
+//           inside `cat`, and a rule that would tell the zeros apart by
+//           their text if they had two
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Sample(name: string, x: f64, narrow: f32)
+.input Sample(IO="file", filename="Sample.csv", delimiter=",")
+
+// 1) Each width's text.
+.decl Text(name: string, x: string, narrow: string)
+Text(name, to_string(x), to_string(narrow)) :- Sample(name, x, narrow).
+.output Text
+
+// 2) A computed zero: a negative float times zero is the zero.
+.decl Scaled(name: string, x: string)
+Scaled(name, to_string(x * 0.0)) :- Sample(name, x, _).
+.output Scaled
+
+// 3) The text as part of another.
+.decl Label(out: string)
+Label(cat(name, cat("=", to_string(x)))) :- Sample(name, x, _).
+.output Label
+
+// 4) Equal values have equal text.
+.decl OneZero(name: string)
+OneZero(name) :- Sample(name, x, _), x = 0.0, to_string(x) = to_string(0.0).
+.output OneZero

@@ -58,19 +58,14 @@ impl Codegen {
                 Ok(quote! { #s.ordinal() as i32 })
             }
             BuiltinOperator::ToString => {
+                // `flowlog_runtime::builtin::ToText` writes each column
+                // type, a float's zero as one text whatever its sign.
                 let [n] = operands(op, args)?;
-                let value = self.arithmetic_to_token(n, string_intern, resolve_var)?;
-                // `.to_string()` would bind to an expression's last factor,
-                // and does not lex after an integer literal; any other
-                // factor is one term.
-                let grouped = !n.rest.is_empty()
-                    || matches!(&n.init, FactorArgument::Const(c) if c.ty().is_integer());
-                let receiver = if grouped {
-                    quote! { (#value) }
-                } else {
-                    value
-                };
-                Ok(emit_string(quote! { #receiver.to_string() }, string_intern))
+                let value = self.arithmetic_to_argument(n, string_intern, resolve_var)?;
+                Ok(emit_string(
+                    quote! { ::flowlog_runtime::builtin::ToText::to_text(&(#value)) },
+                    string_intern,
+                ))
             }
             BuiltinOperator::ToNumber => {
                 // The step's domain guard drops a row whose text does not
@@ -318,11 +313,19 @@ mod tests {
         true,
         quote! { v.0.clone().ordinal() as i32 }
     )]
-    #[case::to_string(BuiltinOperator::ToString, false, quote! { v.0.clone().to_string() })]
+    #[case::to_string(
+        BuiltinOperator::ToString,
+        false,
+        quote! { ::flowlog_runtime::builtin::ToText::to_text(&(v.0.clone())) }
+    )]
     #[case::interned_to_string(
         BuiltinOperator::ToString,
         true,
-        quote! { ::flowlog_runtime::intern::intern(&v.0.clone().to_string()) }
+        quote! {
+            ::flowlog_runtime::intern::intern(
+                &::flowlog_runtime::builtin::ToText::to_text(&(v.0.clone()))
+            )
+        }
     )]
     #[case::to_number(
         BuiltinOperator::ToNumber,
