@@ -1,0 +1,26 @@
+// ============================================================================
+// Suite   : agg_braces_rekey_atom
+// Feature : an aggregate whose braces read the atom that holds its group
+//           key, by the same columns in another order
+// Covers  : `Pair(a, b, t)` is the keys the braces of `count : { Pair(b, a,
+//           t) }` start from. The braces number their atoms apart from the
+//           body, so behind one other atom the body's `Pair` and the
+//           braces' are one collection, and the braces' join reads it on
+//           both sides: by `(a, b, t)` on the left and by `(b, a, t)` on
+//           the right. A pair counts its mirror image. With
+//           the atom behind another, where the two collide, and in front
+// ============================================================================
+
+.decl Pair(a: int64, b: int64, tag: symbol)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+
+.decl Side(name: symbol, note: symbol)
+.input Side(IO="file", filename="Side.csv", delimiter=",")
+
+.decl Behind(tag: symbol, name: symbol, n: int64)
+Behind(t, s, n) :- Side(s, _), Pair(a, b, t), n = count : { Pair(b, a, t) }.
+.output Behind
+
+.decl InFront(tag: symbol, name: symbol, n: int64)
+InFront(t, s, n) :- Pair(a, b, t), Side(s, _), n = count : { Pair(b, a, t) }.
+.output InFront

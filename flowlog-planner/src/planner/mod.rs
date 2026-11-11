@@ -26,6 +26,7 @@ pub(crate) use rule_planner::RulePlanner;
 pub use stratum_planner::BindingOperation;
 pub use stratum_planner::RelationBindingPlan;
 pub use stratum_planner::StratumPlanner;
+pub(crate) use transformation::InputSide;
 pub(crate) use transformation::KeyValueLayout;
 pub use transformation::Transformation;
 pub use transformation::TransformationFlow;

@@ -27,16 +27,21 @@ use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
 use crate::catalog::ComparisonExprPos;
 use crate::catalog::KvPredicates;
+use crate::planner::InputSide;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
 use crate::planner::TransformationInfo;
 
-/// Ordered consumer indices alongside their key/value index selections.
-/// (minimum consumer id, consumer ids, key indices, value indices)
-type ConsumerLayout = (usize, Vec<usize>, Vec<usize>, Vec<usize>);
-/// Assigned producer indices with their consumers and key/value index selections.
-/// (assigned producer ids, consumer ids, key indices, value indices)
-type LayoutAssignment = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
+/// One reading of a collection: the consumer's index and the side it
+/// reads the collection on. A join reading one collection on both sides
+/// is two readers of it.
+type Reader = (usize, InputSide);
+/// Ordered readers alongside their key/value index selections.
+/// (minimum consumer id, readers, key indices, value indices)
+type ConsumerLayout = (usize, Vec<Reader>, Vec<usize>, Vec<usize>);
+/// Assigned producer indices with their readers and key/value index selections.
+/// (assigned producer ids, readers, key indices, value indices)
+type LayoutAssignment = (Vec<usize>, Vec<Reader>, Vec<usize>, Vec<usize>);
 
 // =========================================================================
 // Fusion
@@ -227,11 +232,10 @@ impl RulePlanner {
             let producer_consumer_assignments =
                 Self::assign_layout_to_producer(tx_fp, &producer_indices, &consumer_layouts)?;
 
-            for (producers, consumers, key_indices, value_indices) in producer_consumer_assignments
-            {
+            for (producers, readers, key_indices, value_indices) in producer_consumer_assignments {
                 trace!(
-                    "[fuse_kv_layout] fuse at producer fp {:#018x} -> consumers {:?}; key ids: {:?}, value ids: {:?}",
-                    tx_fp, consumers, key_indices, value_indices
+                    "[fuse_kv_layout] fuse at producer fp {:#018x} -> readers {:?}; key ids: {:?}, value ids: {:?}",
+                    tx_fp, readers, key_indices, value_indices
                 );
                 // A keyed output is the shape a join, an antijoin, or an
                 // aggregate reads, and codegen arranges each one. Only maps
@@ -245,11 +249,11 @@ impl RulePlanner {
                 // fingerprint, and each copy takes the layout of the
                 // readers assigned to it: the body's join does not key the
                 // copy the braces' map reads.
-                let rows = consumers
+                let rows = readers
                     .iter()
-                    .all(|&consumer| self.transformation_infos[consumer].is_map());
+                    .all(|&(consumer, _)| self.transformation_infos[consumer].is_map());
                 if rows {
-                    for &consumer in &consumers {
+                    for &(consumer, _) in &readers {
                         self.transformation_infos[consumer].read_input_as_rows()?;
                     }
                 }
@@ -268,9 +272,15 @@ impl RulePlanner {
                     };
                 }
 
-                // Update consumers to use new fingerprint
-                for consumer_idx in consumers {
-                    self.transformation_infos[consumer_idx].update_input_fp(new_output_fp, tx_fp);
+                // Each reader moves alone. A join reading the collection
+                // on both sides by different keys is assigned two copies,
+                // and moving every input that names the old fingerprint
+                // would point both sides at the first copy, keyed for one
+                // side only: the join would then match the collection
+                // with itself column for column.
+                for (consumer_idx, side) in readers {
+                    self.transformation_infos[consumer_idx]
+                        .update_input_fp_on(side, new_output_fp)?;
                 }
             }
         }
@@ -466,46 +476,41 @@ impl RulePlanner {
         })
     }
 
-    /// Groups consumers by their own input layouts, ordered by first use.
+    /// Groups the readers of `input_fp` by the layout each reads it by,
+    /// ordered by first use. A consumer reading it on both sides is a
+    /// reader on each, in one group only when the two layouts agree.
     fn collect_consumer_layout_indices(
         &self,
         consumer_indices: &[usize],
         input_fp: u64,
     ) -> Result<Vec<ConsumerLayout>, PlanError> {
-        let mut layouts: BTreeMap<(Vec<usize>, Vec<usize>), Vec<usize>> = BTreeMap::new();
+        let mut layouts: BTreeMap<(Vec<usize>, Vec<usize>), Vec<Reader>> = BTreeMap::new();
 
-        for &consumer_idx in consumer_indices {
-            let consumer = &self.transformation_infos[consumer_idx];
-            let (left_fp, right_fp) = consumer.input_info_fp();
-            let (left_layout, right_layout) = consumer.input_kv_layout();
-            let layout = if left_fp == input_fp {
-                Some(left_layout)
-            } else if right_fp == Some(input_fp) {
-                right_layout
-            } else {
-                None
-            }
-            .ok_or_else(|| {
-                PlanError::internal(format!(
+        // A consumer reading the collection twice may be listed twice.
+        let consumer_indices: BTreeSet<usize> = consumer_indices.iter().copied().collect();
+        for consumer_idx in consumer_indices {
+            let readings = self.transformation_infos[consumer_idx].readings_of(input_fp);
+            if readings.is_empty() {
+                return Err(PlanError::internal(format!(
                     "collect_consumer_layout_indices: consumer idx {consumer_idx} has no input layout for producer fp {input_fp:#018x}"
-                ))
-            })?;
-
-            let (key_indices, value_indices) = layout.extract_argument_ids_from_layout();
-            layouts
-                .entry((key_indices, value_indices))
-                .or_default()
-                .push(consumer_idx);
+                )));
+            }
+            for (side, layout) in readings {
+                layouts
+                    .entry(layout.extract_argument_ids_from_layout())
+                    .or_default()
+                    .push((consumer_idx, side));
+            }
         }
 
         let mut consumer_collection: Vec<ConsumerLayout> = layouts
             .into_iter()
-            .map(|((key_ids, value_ids), mut consumers)| {
-                consumers.sort_unstable();
-                (consumers[0], consumers, key_ids, value_ids)
+            .map(|((key_ids, value_ids), mut readers)| {
+                readers.sort_unstable();
+                (readers[0].0, readers, key_ids, value_ids)
             })
             .collect();
-        consumer_collection.sort_by_key(|(first_consumer, ..)| *first_consumer);
+        consumer_collection.sort_by_key(|(_, readers, ..)| readers[0]);
         Ok(consumer_collection)
     }
 
@@ -654,6 +659,50 @@ mod tests {
             .expect("the braces' filter reads the second copy");
         assert!(filter.is_map());
         assert!(filter.is_row_input());
+    }
+
+    /// The braces number their atoms apart from the body, so an atom of
+    /// each can be one collection under one fingerprint, built twice. When
+    /// the body's atom is the keys the braces start from, the braces' join
+    /// reads that fingerprint on both sides, here by `(x, y)` on the left
+    /// and `(y, x)` on the right, and each side keeps its own key: keyed
+    /// alike, the join would count every row of `A` as its own match.
+    #[test]
+    fn a_join_reading_one_collection_by_two_keys_reads_two_arrangements() {
+        let (mut planner, mut catalog) = rule_planner(
+            "\
+            .decl A(x: int32, y: int32)\n\
+            .decl B(n: int32, m: int32)\n\
+            .decl Out(y: int32, n: int32, c: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(y, n, c) :- B(n, _), A(x, y), c = count : A(y, x).\n",
+        );
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("plan");
+        planner
+            .fuse(catalog.original_atom_fingerprints())
+            .expect("fuse");
+
+        let infos = planner.transformation_infos();
+        let join = infos
+            .iter()
+            .find(|t| t.output_name() == "(a ⋉[x,y] a)")
+            .expect("the braces' join");
+        let (left_fp, right_fp) = join.input_info_fp();
+        let right_fp = right_fp.expect("a join's right input");
+        assert_ne!(left_fp, right_fp);
+        let key_of = |fp: u64| {
+            let copy = infos
+                .iter()
+                .find(|t| t.output_info_fp() == fp)
+                .expect("the arrangement a side reads");
+            copy.output_kv_layout().extract_argument_ids_from_layout().0
+        };
+        assert_eq!(key_of(left_fp), [0, 1]);
+        assert_eq!(key_of(right_fp), [1, 0]);
     }
 
     /// A map whose input another transformation reads too stays: fusing

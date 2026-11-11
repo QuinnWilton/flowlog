@@ -96,6 +96,16 @@ impl fmt::Display for KeyValueLayout {
     }
 }
 
+/// One of a transformation's inputs: a map's only input, a join's or an
+/// antijoin's left, and an aggregate's matches are [`Self::Left`]; a
+/// join's or an antijoin's right and an aggregate's groups are
+/// [`Self::Right`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InputSide {
+    Left,
+    Right,
+}
+
 /// Transformation information, describing how to transform input collection(s)
 /// into an output collection, along with any constraints that must hold.
 ///
@@ -514,6 +524,19 @@ impl TransformationInfo {
         }
     }
 
+    /// The sides that read collection `fp`, each with the layout it reads
+    /// it by. One collection read on both sides is read twice, and the two
+    /// layouts need not agree.
+    pub(crate) fn readings_of(&self, fp: u64) -> Vec<(InputSide, &KeyValueLayout)> {
+        let (left_fp, right_fp) = self.input_info_fp();
+        let (left_layout, right_layout) = self.input_kv_layout();
+        let left = (left_fp == fp).then_some((InputSide::Left, left_layout));
+        let right = right_layout
+            .filter(|_| right_fp == Some(fp))
+            .map(|layout| (InputSide::Right, layout));
+        left.into_iter().chain(right).collect()
+    }
+
     /// Output layout (key/value positions).
     #[inline]
     pub(crate) fn output_kv_layout(&self) -> &KeyValueLayout {
@@ -694,6 +717,70 @@ impl TransformationInfo {
                     }
                 }
             }
+        }
+    }
+
+    /// Points the input on `side` at `new`, and leaves the other where it
+    /// is: a join that reads one collection on both sides by different keys
+    /// reads two arrangements of it. The output fingerprint hashes the
+    /// inputs and is stale until [`Self::refresh_output_fp`] runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the transformation has no input on
+    /// `side`: a map's right, or the groups of an aggregate that takes none.
+    pub(crate) fn update_input_fp_on(
+        &mut self,
+        side: InputSide,
+        new: u64,
+    ) -> Result<(), PlanError> {
+        let input = match (&mut *self, side) {
+            (Self::KVToKV { input_info_fp, .. }, InputSide::Left) => Some(input_info_fp),
+            (Self::KVToKV { .. }, InputSide::Right) => None,
+            (
+                Self::JoinToKV {
+                    left_input_info_fp, ..
+                }
+                | Self::AntiJoinToKV {
+                    left_input_info_fp, ..
+                },
+                InputSide::Left,
+            ) => Some(left_input_info_fp),
+            (
+                Self::JoinToKV {
+                    right_input_info_fp,
+                    ..
+                }
+                | Self::AntiJoinToKV {
+                    right_input_info_fp,
+                    ..
+                },
+                InputSide::Right,
+            ) => Some(right_input_info_fp),
+            (
+                Self::AggregateToKV {
+                    matches_input_info_fp,
+                    ..
+                },
+                InputSide::Left,
+            ) => Some(matches_input_info_fp),
+            (
+                Self::AggregateToKV {
+                    groups_input_info_fp,
+                    ..
+                },
+                InputSide::Right,
+            ) => groups_input_info_fp.as_mut(),
+        };
+        match input {
+            Some(input) => {
+                *input = new;
+                Ok(())
+            }
+            None => Err(PlanError::internal(format!(
+                "update_input_fp_on: {} has no {side:?} input",
+                self.output_name()
+            ))),
         }
     }
 

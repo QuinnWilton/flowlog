@@ -20,6 +20,7 @@ mod flow;
 mod info;
 
 pub use flow::TransformationFlow;
+pub(crate) use info::InputSide;
 pub(crate) use info::KeyValueLayout;
 pub(crate) use info::TransformationInfo;
 
