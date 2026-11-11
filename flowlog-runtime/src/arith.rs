@@ -14,7 +14,8 @@
 //! a value they answer it, and elsewhere they wrap, whatever the build,
 //! but for `div` and `rem`, which panic on a zero divisor. `/` and `%`
 //! truncate toward zero. Float arithmetic is IEEE and total, a zero
-//! divisor included.
+//! divisor included, with one zero: `-0` and `0` are one value to every
+//! comparison, so `/` by either, and `^` of either, answer as for `0`.
 //!
 //! The shifts and `^` follow Souffle but for that. A shift count is
 //! masked to the operand width (`1 bshl 64` is `1 bshl 0` on 64 bits).
@@ -185,7 +186,8 @@ macro_rules! float_ops {
         impl Pow for OrderedFloat<$t> {
             #[inline]
             fn pow(self, exponent: Self) -> Self {
-                OrderedFloat(self.0.powf(exponent.0))
+                // A zero base has no sign: see `div`.
+                OrderedFloat((self.0 + 0.0).powf(exponent.0))
             }
         }
         impl Arith for OrderedFloat<$t> {
@@ -203,7 +205,10 @@ macro_rules! float_ops {
             }
             #[inline]
             fn div(self, rhs: Self) -> Self {
-                self / rhs
+                // The two zeros are one value, so a quotient by either
+                // is the same infinity, toward the dividend: `-0 + 0` is
+                // `0`, and adding `0` changes no other float.
+                OrderedFloat(self.0 / (rhs.0 + 0.0))
             }
             #[inline]
             fn rem(self, rhs: Self) -> Self {
@@ -722,6 +727,38 @@ mod tests {
         assert_eq!(
             div(OrderedFloat(1.0f64), OrderedFloat(0.0)),
             OrderedFloat(f64::INFINITY)
+        );
+    }
+    /// The two zeros are one value: a quotient by either is the infinity
+    /// toward the dividend, and a negative power of either is positive.
+    #[test]
+    fn a_float_zero_divides_and_is_raised_whatever_its_sign() {
+        for zero in [0.0_f64, -0.0] {
+            let zero = OrderedFloat(zero);
+            assert_eq!(div(OrderedFloat(1.0), zero), OrderedFloat(f64::INFINITY));
+            assert_eq!(
+                div(OrderedFloat(-1.0), zero),
+                OrderedFloat(f64::NEG_INFINITY)
+            );
+            assert!(div(zero, zero).is_nan());
+            assert_eq!(pow(zero, OrderedFloat(-1.0)), OrderedFloat(f64::INFINITY));
+            assert_eq!(
+                checked_div(OrderedFloat(1.0), zero),
+                Some(OrderedFloat(f64::INFINITY))
+            );
+        }
+        assert_eq!(
+            div(OrderedFloat(1.0_f32), OrderedFloat(-0.0)),
+            OrderedFloat(f32::INFINITY)
+        );
+        // Any other divisor divides as it always did.
+        assert_eq!(
+            div(OrderedFloat(1.0), OrderedFloat(-4.0)),
+            OrderedFloat(-0.25)
+        );
+        assert_eq!(
+            div(OrderedFloat(1.0), OrderedFloat(f64::NEG_INFINITY)),
+            OrderedFloat(0.0)
         );
     }
 }

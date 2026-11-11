@@ -1,0 +1,5 @@
+up,1,0.0
+up_negative_zero,1,-0.0
+down,-1,0.0
+down_negative_zero,-1,-0.0
+none,0,-0.0

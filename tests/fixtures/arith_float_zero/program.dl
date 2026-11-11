@@ -1,0 +1,26 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : arith_float_zero
+// Feature : a float's two zeros are one value to arithmetic, as they are
+//           to every comparison
+// Covers  : `/` by a zero of either sign read from a file and by one
+//           computed (`-1.0 * 0.0`), which is the infinity toward the
+//           dividend; `0 / 0`, a NaN; and a negative power of either zero
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Pair(name: string, x: f64, zero: f64)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+
+// 1) A quotient by zero is toward the dividend, whichever zero divides.
+.decl Quotient(name: string, q: f64)
+Quotient(name, x / zero) :- Pair(name, x, zero).
+.output Quotient
+
+// 2) A zero that arithmetic made negative divides as zero does.
+.decl Computed(name: string, q: f64)
+Computed(name, 1.0 / (x * 0.0)) :- Pair(name, x, _).
+.output Computed
+
+// 3) A negative power of either zero.
+.decl Power(name: string, p: f64)
+Power(name, zero ^ -1.0) :- Pair(name, _, zero).
+.output Power

@@ -1,0 +1,5 @@
+down	-inf
+down_negative_zero	-inf
+none	NaN
+up	inf
+up_negative_zero	inf
