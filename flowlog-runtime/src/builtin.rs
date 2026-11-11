@@ -1,7 +1,17 @@
-//! Domains of the partial built-in functions, `to_number` and `substr`.
-//! A partial function has no value outside its domain, so a rule has no
-//! row for a binding that would evaluate one there; generated code tests
-//! these before it evaluates the call and drops a row that fails.
+//! Domains of the partial built-in functions, `to_number`, `substr`,
+//! `to_float`, and `ftoi`, and the conversions between numbers. A partial
+//! function has no value outside its domain, so a rule has no row for a
+//! binding that would evaluate one there; generated code tests these
+//! before it evaluates the call and drops a row that fails.
+//!
+//! `to_float` and `ftoi` are the only ways from one numeric type to
+//! another: `as` casts within one primitive, and arithmetic takes operands
+//! of one type.
+
+use ordered_float::OrderedFloat;
+
+use crate::intern::Symbol;
+use crate::intern::resolve;
 
 /// Returns `true` if `to_number(text)` is defined: `text` is an `int32`
 /// as Rust's `str::parse` reads one, an optional `+` or `-` then ASCII
@@ -20,6 +30,158 @@ pub fn to_number_defined(text: &str) -> bool {
 pub fn substr_defined(text: &str, start: i32, len: i32) -> bool {
     len >= 0 && usize::try_from(start).is_ok_and(|start| start <= text.chars().count())
 }
+
+/// Returns the `f64` that `text` spells, or `None` where `to_float(text)`
+/// has no value. `text` is an optional `+` or `-`, ASCII digits, an
+/// optional `.` and more digits, and an optional exponent (`e` or `E`, an
+/// optional sign, digits), with nothing around them: `3`, `-0.5`,
+/// `3.4e38`. The value is the nearest `f64`, and there is none where
+/// that is infinite. `inf`, `NaN`, `.5` and `5.`, which Rust's own
+/// `str::parse` reads, are not spellings here.
+#[must_use]
+pub fn float_of_text(text: &str) -> Option<f64> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(mantissa),
+    };
+    let exponent_ok = exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
+    if !(mantissa_ok && exponent_ok) {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+/// A value `to_float` converts: an integer of any width, a float of
+/// either, or a string.
+pub trait ToFloat {
+    /// Returns `true` if `to_float(self)` is defined: always for a
+    /// number, and for a string where [`float_of_text`] reads it.
+    fn to_float_defined(&self) -> bool {
+        true
+    }
+
+    /// The nearest `f64` to `self`, ties to the even one. A string
+    /// outside the domain answers `0`; the step's domain guard drops its
+    /// row before this runs.
+    fn to_float(&self) -> OrderedFloat<f64>;
+}
+
+macro_rules! integer_to_float {
+    ($($ty:ty),*) => {$(
+        impl ToFloat for $ty {
+            #[inline]
+            fn to_float(&self) -> OrderedFloat<f64> {
+                // `as` rounds an integer past 2^53 to the nearest `f64`,
+                // ties to even.
+                OrderedFloat(*self as f64)
+            }
+        }
+    )*};
+}
+
+integer_to_float!(i8, i16, i32, i64, u8, u16, u32, u64);
+
+impl ToFloat for OrderedFloat<f32> {
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        OrderedFloat(f64::from(self.0))
+    }
+}
+
+impl ToFloat for OrderedFloat<f64> {
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        *self
+    }
+}
+
+impl ToFloat for str {
+    #[inline]
+    fn to_float_defined(&self) -> bool {
+        float_of_text(self).is_some()
+    }
+
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        OrderedFloat(float_of_text(self).unwrap_or(0.0))
+    }
+}
+
+impl ToFloat for String {
+    #[inline]
+    fn to_float_defined(&self) -> bool {
+        self.as_str().to_float_defined()
+    }
+
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        self.as_str().to_float()
+    }
+}
+
+impl ToFloat for Symbol {
+    #[inline]
+    fn to_float_defined(&self) -> bool {
+        resolve(*self).to_float_defined()
+    }
+
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        resolve(*self).to_float()
+    }
+}
+
+impl<T: ToFloat + ?Sized> ToFloat for &T {
+    #[inline]
+    fn to_float_defined(&self) -> bool {
+        (**self).to_float_defined()
+    }
+
+    #[inline]
+    fn to_float(&self) -> OrderedFloat<f64> {
+        (**self).to_float()
+    }
+}
+
+/// A float `ftoi` truncates to an `int32`.
+pub trait Ftoi: Copy {
+    /// Returns `true` if `ftoi(self)` is defined: `self` is a number,
+    /// and with its fraction dropped it is an `int32`.
+    fn ftoi_defined(self) -> bool;
+
+    /// `self` with its fraction dropped. Outside the domain it answers
+    /// the nearest `int32`, or `0` for a NaN; the step's domain guard
+    /// drops the row before this runs.
+    fn ftoi(self) -> i32;
+}
+
+macro_rules! float_ftoi {
+    ($($ty:ty),*) => {$(
+        impl Ftoi for OrderedFloat<$ty> {
+            #[inline]
+            fn ftoi_defined(self) -> bool {
+                // Both bounds are exact in either width, and a NaN fails
+                // both comparisons.
+                let value = f64::from(self.0);
+                value > -2_147_483_649.0 && value < 2_147_483_648.0
+            }
+
+            #[inline]
+            fn ftoi(self) -> i32 {
+                // `as` truncates toward zero and saturates.
+                self.0 as i32
+            }
+        }
+    )*};
+}
+
+float_ftoi!(f32, f64);
 
 #[cfg(test)]
 mod tests {
@@ -70,5 +232,92 @@ mod tests {
         #[case] defined: bool,
     ) {
         assert_eq!(substr_defined(text, start, len), defined);
+    }
+    // Cases: text, value.
+    #[rstest]
+    #[case::digits("3", Some(3.0))]
+    #[case::signed("-0.5", Some(-0.5))]
+    #[case::plus("+2", Some(2.0))]
+    #[case::exponent("3.4e38", Some(3.4e38))]
+    #[case::upper_exponent("1E-3", Some(0.001))]
+    #[case::signed_exponent("25e+1", Some(250.0))]
+    #[case::leading_zeros("007.50", Some(7.5))]
+    #[case::rounds_to_nearest("0.1", Some(0.1))]
+    #[case::below_the_smallest("1e-400", Some(0.0))]
+    #[case::largest("1.7976931348623157e308", Some(f64::MAX))]
+    #[case::past_the_largest("1.8e308", None)]
+    #[case::empty("", None)]
+    #[case::sign_alone("-", None)]
+    #[case::no_whole_part(".5", None)]
+    #[case::no_fraction("5.", None)]
+    #[case::no_exponent_digits("1e", None)]
+    #[case::two_signs("--1", None)]
+    #[case::leading_space(" 1", None)]
+    #[case::trailing_space("1 ", None)]
+    #[case::infinity("inf", None)]
+    #[case::not_a_number("NaN", None)]
+    #[case::hexadecimal("0x10", None)]
+    #[case::digits_of_another_script("\u{664}", None)]
+    fn float_of_text_reads_a_decimal_and_nothing_else(
+        #[case] text: &str,
+        #[case] value: Option<f64>,
+    ) {
+        assert_eq!(float_of_text(text), value);
+        assert_eq!(text.to_float_defined(), value.is_some());
+    }
+
+    /// A number always has a float: the nearest one, ties to even, where
+    /// an integer has more bits than a float's fraction holds.
+    #[test]
+    fn to_float_of_a_number_is_the_nearest_f64() {
+        assert_eq!((-3_i8).to_float(), OrderedFloat(-3.0));
+        assert_eq!(
+            u64::MAX.to_float(),
+            OrderedFloat(18_446_744_073_709_551_616.0)
+        );
+        // 2^53 + 1 lies between two floats, and takes the even one.
+        assert_eq!(
+            9_007_199_254_740_993_i64.to_float(),
+            OrderedFloat(9_007_199_254_740_992.0)
+        );
+        assert_eq!(
+            9_007_199_254_740_995_i64.to_float(),
+            OrderedFloat(9_007_199_254_740_996.0)
+        );
+        assert_eq!(
+            OrderedFloat(0.1_f32).to_float(),
+            OrderedFloat(f64::from(0.1_f32))
+        );
+        assert_eq!(OrderedFloat(0.1_f64).to_float(), OrderedFloat(0.1));
+        assert!(7_u8.to_float_defined());
+    }
+
+    // Cases: value, its `int32` where it has one.
+    #[rstest]
+    #[case::whole(3.0, Some(3))]
+    #[case::drops_the_fraction(1.7, Some(1))]
+    #[case::toward_zero(-1.7, Some(-1))]
+    #[case::negative_zero(-0.0, Some(0))]
+    #[case::largest(2_147_483_647.9, Some(i32::MAX))]
+    #[case::smallest(-2_147_483_648.9, Some(i32::MIN))]
+    #[case::past_the_largest(2_147_483_648.0, None)]
+    #[case::past_the_smallest(-2_147_483_649.0, None)]
+    #[case::infinity(f64::INFINITY, None)]
+    #[case::negative_infinity(f64::NEG_INFINITY, None)]
+    #[case::not_a_number(f64::NAN, None)]
+    fn ftoi_drops_the_fraction_where_an_int32_holds_the_rest(
+        #[case] value: f64,
+        #[case] expected: Option<i32>,
+    ) {
+        let value = OrderedFloat(value);
+        assert_eq!(value.ftoi_defined().then(|| value.ftoi()), expected);
+    }
+
+    /// An `f32` has the domain of the `f64` it widens to.
+    #[test]
+    fn ftoi_of_an_f32_is_that_of_its_f64() {
+        assert_eq!(OrderedFloat(-2.5_f32).ftoi(), -2);
+        assert!(!OrderedFloat(2_147_483_648.0_f32).ftoi_defined());
+        assert!(!OrderedFloat(f32::NAN).ftoi_defined());
     }
 }

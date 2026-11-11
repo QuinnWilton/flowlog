@@ -204,7 +204,9 @@ impl Codegen {
                 for arg in args {
                     self.arithmetic_checks(arg, string_intern, types, resolve_var, checks)?;
                 }
-                if let Some(check) = self.builtin_check(*op, args, string_intern, resolve_var)? {
+                if let Some(check) =
+                    self.builtin_check(*op, args, string_intern, types, resolve_var)?
+                {
                     checks.push(check);
                 }
                 Ok(())
@@ -220,12 +222,31 @@ impl Codegen {
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
         string_intern: bool,
+        types: (&KvTypes, Option<&KvTypes>),
         resolve_var: &F,
     ) -> Result<Option<TokenStream>, CodegenError>
     where
         F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
     {
         match op {
+            BuiltinOperator::ToFloat => {
+                let [value] = operands(op, args)?;
+                // A number always has a float; only a string may spell none.
+                if self.infer_expr_type(value, types.0, types.1)? != DataType::String {
+                    return Ok(None);
+                }
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(Some(quote! {
+                    ::flowlog_runtime::builtin::ToFloat::to_float_defined(&(#value))
+                }))
+            }
+            BuiltinOperator::Ftoi => {
+                let [value] = operands(op, args)?;
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(Some(
+                    quote! { ::flowlog_runtime::builtin::Ftoi::ftoi_defined(#value) },
+                ))
+            }
             BuiltinOperator::ToNumber => {
                 let [s] = operands(op, args)?;
                 if number_literal(s) {
@@ -255,7 +276,9 @@ impl Codegen {
             | BuiltinOperator::Ord
             | BuiltinOperator::ToString
             | BuiltinOperator::Cat
-            | BuiltinOperator::Hash => Ok(None),
+            | BuiltinOperator::Hash
+            | BuiltinOperator::Min
+            | BuiltinOperator::Max => Ok(None),
         }
     }
 }
@@ -536,6 +559,53 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(guard_of(&[slice]), guard);
+    }
+
+    /// A number always has a float, so `to_float` is tested only on a
+    /// string; `ftoi` is tested on any float; `min` and `max` are total.
+    // Cases: built-in, argument, guard.
+    #[rstest]
+    #[case::to_float_of_an_integer(BuiltinOperator::ToFloat, value(0), None)]
+    #[case::to_float_of_a_float(BuiltinOperator::ToFloat, value(4), None)]
+    #[case::to_float_of_a_string(
+        BuiltinOperator::ToFloat,
+        value(3),
+        tokens(quote! { ::flowlog_runtime::builtin::ToFloat::to_float_defined(&(v.3.clone())) })
+    )]
+    #[case::ftoi(
+        BuiltinOperator::Ftoi,
+        value(4),
+        tokens(quote! { ::flowlog_runtime::builtin::Ftoi::ftoi_defined(v.4) })
+    )]
+    fn a_conversion_is_tested_where_it_is_partial(
+        #[case] op: BuiltinOperator,
+        #[case] arg: FactorArgument,
+        #[case] guard: Option<String>,
+    ) {
+        let converted = expr(builtin(op, vec![arg]), Vec::new());
+        assert_eq!(guard_of(&[converted]), guard);
+    }
+
+    #[test]
+    fn an_extremum_needs_no_guard_of_its_own() {
+        let greatest = expr(
+            builtin(BuiltinOperator::Max, vec![value(0), value(1)]),
+            Vec::new(),
+        );
+        assert_eq!(guard_of(&[greatest]), None);
+        // Its operands' checks are still made.
+        let quotient = expr(value(0), vec![(ArithmeticOperator::Divide, value(1))]);
+        let least = expr(
+            builtin(
+                BuiltinOperator::Min,
+                vec![FactorArgument::Group(Box::new(quotient)), value(2)],
+            ),
+            Vec::new(),
+        );
+        assert_eq!(
+            guard_of(&[least]),
+            tokens(quote! { ::flowlog_runtime::arith::checked_div(v.0, v.1).is_some() })
+        );
     }
 
     /// A divisor computed by `to_number` is tested only after its text is.

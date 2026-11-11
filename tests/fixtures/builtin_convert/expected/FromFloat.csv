@@ -1,0 +1,7 @@
+alice	1.75	0.5
+bob	-1.75	-2.5
+claudette	2147483647.5	16777216
+dmitri	2147483648	3000000000
+erin	NaN	inf
+frank	-2147483648.5	-0.5
+gus	4	4

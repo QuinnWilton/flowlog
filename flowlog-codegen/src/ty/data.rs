@@ -136,7 +136,14 @@ impl Codegen {
                 .find(|e| e.name() == name)
                 .map(|e| e.ret_type())
                 .ok_or_else(|| CodegenError::internal(format!("UDF `{name}` not declared"))),
-            FactorArgument::Builtin { op, .. } => Ok(op.ret_type()),
+            FactorArgument::Builtin { op, args } => match (op.ret_type(), args.first()) {
+                (Some(fixed), _) => Ok(fixed),
+                // `min` and `max` answer a value of their operands' type.
+                (None, Some(first)) => self.infer_expr_type(first, left_type, right_type),
+                (None, None) => Err(CodegenError::internal(format!(
+                    "`{op}` has no argument to take its type from"
+                ))),
+            },
             FactorArgument::Group(a) => self.infer_expr_type(a, left_type, right_type),
             FactorArgument::Tuple { fields } => {
                 let dts = fields

@@ -1,0 +1,52 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_convert_raw
+// Feature : `to_float` and `ftoi` over strings that are not interned (see
+//           `builtin_convert` for the interned run of the same program)
+// Covers  : an integer of each of three widths (one past 2^53, which takes
+//           the nearest float), a float of each width, a string that
+//           spells a float and strings that spell none (no row), a literal
+//           string, `ftoi` dropping a fraction toward zero, and no row for
+//           a float no int32 holds (too large, infinite, a NaN); both in a
+//           head and in a comparison
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Number(name: string, n: int32, big: int64, small: uint8, x: f64, narrow: f32)
+.input Number(IO="file", filename="Number.csv", delimiter=",")
+
+.decl Text(s: string)
+.input Text(IO="file", filename="Text.csv", delimiter=",")
+
+// 1) Any integer has a float.
+.decl FromInteger(name: string, n: f64, big: f64, small: f64)
+FromInteger(name, to_float(n), to_float(big), to_float(small)) :- Number(name, n, big, small, _, _).
+.output FromInteger
+
+// 2) A float of either width has an f64.
+.decl FromFloat(name: string, x: f64, narrow: f64)
+FromFloat(name, to_float(x), to_float(narrow)) :- Number(name, _, _, _, x, narrow).
+.output FromFloat
+
+// 3) A string has the float it spells, and no row where it spells none.
+.decl FromText(s: string, x: f64)
+FromText(s, to_float(s)) :- Text(s).
+.output FromText
+
+// 4) The same in a comparison, against a literal string's float.
+.decl Large(s: string)
+Large(s) :- Text(s), to_float(s) > to_float("1e3").
+.output Large
+
+// 5) A float with its fraction dropped, where an int32 holds the rest.
+.decl Whole(name: string, x: int32, narrow: int32)
+Whole(name, ftoi(x), ftoi(narrow)) :- Number(name, _, _, _, x, narrow).
+.output Whole
+
+// 6) The two together: a float that is a whole number.
+.decl IsWhole(name: string)
+IsWhole(name) :- Number(name, _, _, _, x, _), to_float(ftoi(x)) = x.
+.output IsWhole
+
+// 7) Arithmetic across the conversion.
+.decl Half(name: string, half: f64)
+Half(name, to_float(n) / 2.0) :- Number(name, n, _, _, _, _).
+.output Half

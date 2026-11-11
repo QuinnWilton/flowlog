@@ -268,7 +268,7 @@ arithmetic_expr = { factor ~ (arithmetic_op ~ factor)* }
 // and tuple patterns, not to arithmetic. Casts have their own argument
 // grammar; excluding `as` from identifiers prevents a failed cast from
 // retrying its recursive operand as a function call (issue #298).
-factor = { as_cast | constant | call_expr | aggregate_expr | paren_factor | variable }
+factor = { as_cast | constant | call_expr | extremum_call | aggregate_expr | paren_factor | variable }
 
 // `as(factor, TargetType)` is an explicit cast and a runtime no-op. The
 // typechecker removes it after validating the subtype relationship. Its
@@ -448,6 +448,16 @@ call_name = _{ string_constraint_op ~ &"(" | relation_ref }
 // Try values before `_` so a variable such as `_x` stays one argument.
 // Type arguments belong exclusively to `as_cast`.
 call_arg = _{ arithmetic_expr | placeholder }
+
+// `min(a, b)` and `max(a, b, c)`: the least or the greatest of two or more
+// values, as Souffle's functors of those names. `min` and `max` are the
+// aggregate operators' keywords, so `call_expr` cannot name them. The
+// parenthesis and the comma tell a call from an aggregate, whose target is
+// one expression before a `:`. A parenthesized tuple target, `min (a, b) :
+// body`, stays an aggregate, for the typechecker to refuse.
+extremum_call = {
+    (min | max) ~ "(" ~ arithmetic_expr ~ ("," ~ arithmetic_expr)+ ~ ")" ~ !":"
+}
 
 // =============================================================================
 // ATOMS (RELATION REFERENCES)

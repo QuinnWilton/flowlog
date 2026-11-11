@@ -55,7 +55,7 @@ pub(super) fn infer_factor(
         Factor::Var(v) => bindings.get(v).map(|(ty, _)| ty.clone()),
         Factor::Const(c) => Some(c.ty().clone()),
         Factor::FnCall(fc) => Some(infer_fn_call(fc, bindings, udfs)?),
-        Factor::Builtin(bc) => Some(infer_builtin_call(bc, bindings, udfs)?),
+        Factor::Builtin(bc) => infer_builtin_call(bc, bindings, udfs)?,
         // A cast is a runtime no-op, so its scalar operand must already have
         // the target's primitive, or the cast would be silently dropped. A
         // polymorphic literal takes it, so the cast, not the expression
@@ -130,13 +130,16 @@ pub(super) fn infer_factor(
     })
 }
 
-/// Type-check a built-in call against its [`BuiltinOperator`] signature.
-/// Arity is already enforced by the parser, so only per-arg types here.
+/// Type-check a built-in call against its [`BuiltinOperator`] signature,
+/// and answer its type. Arity is already enforced by the parser, so only
+/// per-arg types here. A built-in of no fixed type (`min`, `max`) answers
+/// the one type its operands merge to, as an arithmetic expression's
+/// factors do, or `None` while every operand is an unbound variable.
 fn infer_builtin_call(
     bc: &BuiltinCall,
     bindings: &Bindings,
     udfs: &UdfSigs,
-) -> Result<DataType, ParseError> {
+) -> Result<Option<DataType>, ParseError> {
     let op = bc.op();
     debug_assert!(
         op.arity().admits(bc.args().len()),
@@ -146,6 +149,7 @@ fn infer_builtin_call(
     // An arg is valid if its type is in the parameter's allowed set. A
     // multi-element set is a polymorphic parameter (e.g. `to_string` over any
     // numeric/bool scalar); a tuple operand fits no scalar set and is rejected.
+    let mut operands: Option<DataType> = None;
     for (i, arg) in bc.args().iter().enumerate() {
         let Some(allowed) = op.param_types(i) else {
             return Err(grammar_bug(format!("`{op}` was called with argument {i}")));
@@ -162,9 +166,27 @@ fn infer_builtin_call(
                 found: kind.defaulted(),
             });
         }
+        operands = Some(match operands {
+            None => kind,
+            Some(existing) => match existing.merge(&kind) {
+                Some(merged) => merged,
+                // Only operands that must agree are held to each other.
+                None if op.ret_type().is_none() => {
+                    return Err(ParseError::ArithmeticTypeMismatch {
+                        span: bc.span(),
+                        left: existing.defaulted(),
+                        right: kind.defaulted(),
+                    });
+                }
+                None => existing,
+            },
+        });
     }
 
-    Ok(op.ret_type())
+    Ok(match op.ret_type() {
+        Some(fixed) => Some(fixed),
+        None => operands,
+    })
 }
 
 fn infer_fn_call(fc: &FnCall, bindings: &Bindings, udfs: &UdfSigs) -> Result<DataType, ParseError> {
@@ -255,7 +277,7 @@ fn pin_factor(
         }
         Factor::Var(_) => Ok(()),
         Factor::FnCall(fc) => pin_fn_call(fc, bindings, udfs),
-        Factor::Builtin(bc) => pin_builtin_call(bc, bindings, udfs),
+        Factor::Builtin(bc) => pin_builtin_call(bc, target, bindings, udfs),
         // The enclosing context pinned this expression to the type
         // `infer_factor` gave the cast: its target's root for a scalar
         // operand, the tuple's own type for a tuple. Either way `target` is
@@ -285,13 +307,20 @@ fn pin_factor(
 /// allowed set, so the operand's own type is the right (and only consistent)
 /// pin target: for fixed-type params it equals the declared type, and for
 /// polymorphic params (`to_string`) it's whatever the operand actually is.
+/// The operands of a built-in of no fixed type (`min`, `max`) have the
+/// call's own type, `target`, so a literal among them takes the width of
+/// the operands beside it, or of what the call is compared with.
 fn pin_builtin_call(
     bc: &mut BuiltinCall,
+    target: &DataType,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
+    let own_type = bc.op().ret_type().is_none();
     for arg in bc.args_mut() {
-        if let Some(kind) = infer_expr(arg, bindings, udfs)? {
+        if own_type {
+            pin_expr(arg, target, bindings, udfs)?;
+        } else if let Some(kind) = infer_expr(arg, bindings, udfs)? {
             pin_expr(arg, &kind.defaulted(), bindings, udfs)?;
         }
     }
@@ -421,6 +450,90 @@ mod tests {
             ),
             other => panic!("expected Const, got {other:?}"),
         }
+    }
+
+    /// `max(x, 1)` where `x: int64`: the call has its operands' type, so the
+    /// literal takes `x`'s width and the head takes the call's. Pinning the
+    /// literal to its own default (`Int32`) would mix two widths.
+    #[test]
+    fn extremum_literal_pinned_to_its_operands_type() {
+        let src = "\
+            .decl Item(x: int64)\n\
+            .decl Floor(x: int64)\n\
+            .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+            .output Floor\n\
+            Floor(max(x, 1)) :- Item(x).\n";
+        let program = checked(src).expect("type-check should succeed");
+        let rule = &program.rules()[0];
+        let head_arith = match &rule.head().head_arguments()[0] {
+            HeadArg::Arith(a) => a,
+            other => panic!("expected Arith head arg, got {other:?}"),
+        };
+        let call = match head_arith.init() {
+            Factor::Builtin(call) => call,
+            other => panic!("expected Builtin factor, got {other:?}"),
+        };
+        match call.args()[1].init() {
+            Factor::Const(c) => assert_eq!(c, &Constant::new(DataType::Int64, "1")),
+            other => panic!("expected Const, got {other:?}"),
+        }
+    }
+
+    /// A call of literals alone takes the width of what it is written
+    /// into, as arithmetic of literals does.
+    #[test]
+    fn extremum_of_literals_takes_the_width_around_it() {
+        let src = "\
+            .decl Item(x: int8)\n\
+            .decl Out(x: int8, y: f64)\n\
+            .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(min(3, 4) + x, max(0.5, 1.5)) :- Item(x).\n";
+        checked(src).expect("type-check should succeed");
+    }
+
+    /// The operands of `min` and `max` are of one type, and numbers.
+    // Cases: head expression.
+    #[rstest]
+    #[case::two_widths("min(x, wide)")]
+    #[case::integer_and_float("max(x, 0.5)")]
+    #[case::string("min(name, name)")]
+    #[case::third_operand("max(x, 1, wide)")]
+    fn extremum_of_two_types_or_of_strings_rejected(#[case] call: &str) {
+        let src = format!(
+            ".decl Item(x: int32, wide: int64, name: string)\n\
+             .decl Out(x: int32)\n\
+             .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             Out(x) :- Item(x, wide, name), {call} = {call}.\n"
+        );
+        assert!(checked(&src).is_err(), "`{call}` must be rejected");
+    }
+
+    /// `to_float` answers an `f64` whatever it is given, and `ftoi` an
+    /// `int32`; neither converts a bool, and `ftoi` no integer.
+    #[test]
+    fn conversions_have_fixed_result_types() {
+        let src = |head: &str| {
+            format!(
+                ".decl Item(n: int8, x: f32, s: string, b: bool)\n\
+                 .decl Out(x: f64, n: int32)\n\
+                 .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+                 .output Out\n\
+                 Out({head}) :- Item(n, x, s, b).\n"
+            )
+        };
+        checked(&src("to_float(n) + to_float(x) + to_float(s), ftoi(x)")).expect("type-check");
+        checked(&src("to_float(ftoi(to_float(n))), ftoi(to_float(s))")).expect("type-check");
+        assert_err!(
+            checked(&src("to_float(b), 0")),
+            ParseError::BuiltinArgType { .. }
+        );
+        assert_err!(
+            checked(&src("0.5, ftoi(n)")),
+            ParseError::BuiltinArgType { .. }
+        );
+        assert!(checked(&src("to_float(n), to_float(n)")).is_err());
     }
 
     /// Arithmetic on a tuple operand is rejected at type-check (a clean

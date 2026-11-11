@@ -385,6 +385,7 @@ impl Lexeme for Factor {
         Ok(match inner.rule() {
             Rule::as_cast => Self::Cast(Box::new(inner.lower()?)),
             Rule::call_expr => parse_call_expr(inner)?,
+            Rule::extremum_call => parse_extremum_call(inner)?,
             Rule::variable => Self::Var(inner.text().into()),
             Rule::constant => Self::Const(inner.lower()?),
             Rule::paren_factor => parse_paren_factor(inner)?,
@@ -419,6 +420,23 @@ fn parse_call_expr(node: Node) -> Result<Factor, ParseError> {
     } else {
         Ok(Factor::FnCall(FnCall::new(name.to_string(), args, span)))
     }
+}
+
+/// Lowers `min(a, b, ...)` or `max(a, b, ...)`, whose name is a keyword
+/// and so no `call_expr`'s.
+fn parse_extremum_call(node: Node) -> Result<Factor, ParseError> {
+    let span = node.span();
+    let mut children = node.children();
+    let name = children.next_any("`min` or `max`")?;
+    let op = match name.rule() {
+        Rule::min => BuiltinOperator::Min,
+        Rule::max => BuiltinOperator::Max,
+        other => return Err(grammar_bug(format!("invalid extremum rule: {other:?}"))),
+    };
+    let args = children
+        .map(Node::lower)
+        .collect::<Result<Vec<Arithmetic>, _>>()?;
+    Ok(Factor::Builtin(BuiltinCall::new(op, args, span)?))
 }
 
 /// Lowers value parentheses: a comma selects a tuple; otherwise the contents
@@ -794,6 +812,53 @@ mod tests {
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
     use crate::types::DataType;
+
+    /// `min` and `max` applied to two or more values are calls, though
+    /// their names are the aggregates' keywords, and print as they read.
+    // Cases: source, operator, operands.
+    #[rstest]
+    #[case::least("min(x, 1)", BuiltinOperator::Min, 2)]
+    #[case::greatest("max(x, y + 1, 3)", BuiltinOperator::Max, 3)]
+    #[case::nested("max(min(x, 1), 0)", BuiltinOperator::Max, 2)]
+    fn an_extremum_of_several_values_is_a_call(
+        #[case] source: &str,
+        #[case] op: BuiltinOperator,
+        #[case] operands: usize,
+    ) {
+        let factor: Factor = parse_node(Rule::factor, source);
+        let Factor::Builtin(call) = &factor else {
+            panic!("expected a built-in call, got {factor:?}");
+        };
+        assert_eq!(call.op(), op);
+        assert_eq!(call.args().len(), operands);
+        assert_eq!(factor.to_string(), source);
+    }
+
+    /// One value before a `:` is an aggregate's target, in parentheses or
+    /// not, and so is a parenthesized tuple, which the typechecker refuses.
+    #[rstest]
+    #[case("min x : R(x)")]
+    #[case("max (x) : R(x)")]
+    #[case("min (x + 1) : { R(x) }")]
+    #[case("max (x, y) : R(x, y)")]
+    fn an_extremum_before_a_colon_is_an_aggregate(#[case] source: &str) {
+        let factor: Factor = parse_node(Rule::factor, source);
+        assert!(matches!(factor, Factor::Aggregate(_)), "{factor:?}");
+    }
+
+    /// `min` of one value is neither a call nor, without a body, an
+    /// aggregate.
+    #[rstest]
+    #[case("min(x)")]
+    #[case("max()")]
+    #[case("min(x, )")]
+    fn an_extremum_takes_two_values_or_more(#[case] source: &str) {
+        let parsed = FlowLogParser::parse(Rule::factor, source);
+        assert!(
+            parsed.is_err() || parsed.unwrap().as_str() != source,
+            "`{source}` must not parse whole"
+        );
+    }
 
     #[rstest]
     #[case("x")]

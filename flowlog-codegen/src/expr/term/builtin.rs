@@ -108,6 +108,37 @@ impl Codegen {
                     ::flowlog_runtime::hash::Hasher::new() #(.field(#fields))* .finish()
                 })
             }
+            BuiltinOperator::Min | BuiltinOperator::Max => {
+                // Every column type is `Ord`, a float as `OrderedFloat`
+                // orders it: one NaN, after every other value.
+                let pick = if op == BuiltinOperator::Min {
+                    quote! { ::std::cmp::Ord::min }
+                } else {
+                    quote! { ::std::cmp::Ord::max }
+                };
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.arithmetic_to_argument(arg, string_intern, resolve_var)?);
+                }
+                let mut values = values.into_iter();
+                let first = values.next().ok_or_else(|| {
+                    CodegenError::internal(format!("{op} takes two arguments or more, got none"))
+                })?;
+                Ok(values.fold(first, |least, value| quote! { #pick(#least, #value) }))
+            }
+            BuiltinOperator::ToFloat => {
+                // `flowlog_runtime::builtin::ToFloat` converts each column
+                // type, a string interned or not among them. The step's
+                // domain guard has dropped a string that spells no float.
+                let [value] = operands(op, args)?;
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(quote! { ::flowlog_runtime::builtin::ToFloat::to_float(&(#value)) })
+            }
+            BuiltinOperator::Ftoi => {
+                let [value] = operands(op, args)?;
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(quote! { ::flowlog_runtime::builtin::Ftoi::ftoi(#value) })
+            }
         }
     }
 
@@ -199,7 +230,11 @@ pub(super) fn lowers_to_cast(op: BuiltinOperator) -> bool {
         | BuiltinOperator::ToString
         | BuiltinOperator::ToNumber
         | BuiltinOperator::Cat
-        | BuiltinOperator::Hash => false,
+        | BuiltinOperator::Hash
+        | BuiltinOperator::Min
+        | BuiltinOperator::Max
+        | BuiltinOperator::ToFloat
+        | BuiltinOperator::Ftoi => false,
     }
 }
 
@@ -300,6 +335,50 @@ mod tests {
         #[case] expected: TokenStream,
     ) {
         assert_eq!(lower(op, &[value(0)], string_intern), expected.to_string());
+    }
+
+    /// `min` and `max` fold their operands with `Ord`, which every column
+    /// type has, in the order written.
+    // Cases: built-in, operands, expression.
+    #[rstest]
+    #[case::least(
+        BuiltinOperator::Min,
+        2,
+        quote! { ::std::cmp::Ord::min(v.0.clone(), v.1.clone()) }
+    )]
+    #[case::greatest_of_three(
+        BuiltinOperator::Max,
+        3,
+        quote! {
+            ::std::cmp::Ord::max(::std::cmp::Ord::max(v.0.clone(), v.1.clone()), v.2.clone())
+        }
+    )]
+    fn an_extremum_folds_its_operands(
+        #[case] op: BuiltinOperator,
+        #[case] operands: usize,
+        #[case] expected: TokenStream,
+    ) {
+        let args: Vec<_> = (0..operands).map(value).collect();
+        assert_eq!(lower(op, &args, false), expected.to_string());
+    }
+
+    /// The conversions call the runtime, whose traits pick the meaning by
+    /// the operand's type: `to_float` by reference, as a string is not
+    /// `Copy`.
+    // Cases: built-in, expression.
+    #[rstest]
+    #[case::to_float(
+        BuiltinOperator::ToFloat,
+        quote! { ::flowlog_runtime::builtin::ToFloat::to_float(&(v.0.clone())) }
+    )]
+    #[case::ftoi(
+        BuiltinOperator::Ftoi,
+        quote! { ::flowlog_runtime::builtin::Ftoi::ftoi(v.0.clone()) }
+    )]
+    fn a_conversion_calls_the_runtime(#[case] op: BuiltinOperator, #[case] expected: TokenStream) {
+        for string_intern in [false, true] {
+            assert_eq!(lower(op, &[value(0)], string_intern), expected.to_string());
+        }
     }
 
     #[test]

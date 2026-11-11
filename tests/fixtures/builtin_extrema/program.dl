@@ -1,0 +1,43 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_extrema
+// Feature : `min(a, b, ...)` and `max(a, b, ...)`, the least and the
+//           greatest of two or more numbers of one type
+// Covers  : two columns, a column and a literal (which takes the column's
+//           width), three operands, a call inside arithmetic and inside
+//           another call, floats (a NaN orders after every other float),
+//           a call in a comparison, and a call next to the aggregates
+//           that share its keywords
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Pair(name: string, a: int32, b: int32, wide: int64, x: f64, y: f64)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+
+// 1) Two columns.
+.decl Ends(name: string, least: int32, greatest: int32)
+Ends(name, min(a, b), max(a, b)) :- Pair(name, a, b, _, _, _).
+.output Ends
+
+// 2) A literal takes its operands' width: `wide` is an int64, and so is 1.
+.decl Floor(name: string, at_least_one: int64)
+Floor(name, max(wide, 1)) :- Pair(name, _, _, wide, _, _).
+.output Floor
+
+// 3) Three operands, and a call as an operand of arithmetic and of a call.
+.decl Clamped(name: string, v: int32)
+Clamped(name, min(max(a, 0), 10) + max(a, b, 3)) :- Pair(name, a, b, _, _, _).
+.output Clamped
+
+// 4) Floats order as the engine orders them everywhere else.
+.decl FloatEnds(name: string, least: f64, greatest: f64)
+FloatEnds(name, min(x, y), max(x, y)) :- Pair(name, _, _, _, x, y).
+.output FloatEnds
+
+// 5) A call in a comparison.
+.decl Close(name: string)
+Close(name) :- Pair(name, a, b, _, _, _), max(a, b) - min(a, b) < 5.
+.output Close
+
+// 6) The aggregates of the same names, beside a call.
+.decl Overall(least: int32, greatest: int32, spread: int32)
+Overall(lo, hi, max(hi - lo, 0)) :- lo = min a : { Pair(_, a, _, _, _, _) }, hi = max (b) : { Pair(_, _, b, _, _, _) }.
+.output Overall

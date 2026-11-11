@@ -1,7 +1,8 @@
 //! Built-in value functions for FlowLog Datalog programs.
 //!
 //! - [`BuiltinOperator`]: the intrinsic operators (`strlen`, `substr`,
-//!   `ord`, `to_string`, `to_number`, `cat`, `hash`).
+//!   `ord`, `to_string`, `to_number`, `cat`, `hash`, `min`, `max`,
+//!   `to_float`, `ftoi`).
 //! - [`BuiltinCall`]: an operator applied to argument expressions.
 
 use std::fmt;
@@ -35,6 +36,19 @@ pub enum BuiltinOperator {
     /// any scalar type, that every engine computes alike, as
     /// `flowlog_runtime::hash` specifies it.
     Hash,
+    /// `min(a, b, ...) -> T`: the least of two or more numbers of one
+    /// type `T`.
+    Min,
+    /// `max(a, b, ...) -> T`: the greatest of two or more numbers of one
+    /// type `T`.
+    Max,
+    /// `to_float(v) -> f64`: the nearest float to a number of any type,
+    /// or the float a string spells; partial on strings, over the domain
+    /// `flowlog_runtime::builtin::float_of_text` gives.
+    ToFloat,
+    /// `ftoi(x) -> int32`: a float with its fraction dropped; partial,
+    /// over the domain `flowlog_runtime::builtin::Ftoi` gives.
+    Ftoi,
 }
 
 /// How many arguments a built-in takes.
@@ -71,12 +85,17 @@ impl BuiltinOperator {
     #[must_use]
     pub fn is_partial(self) -> bool {
         match self {
-            BuiltinOperator::Substr | BuiltinOperator::ToNumber => true,
+            BuiltinOperator::Substr
+            | BuiltinOperator::ToNumber
+            | BuiltinOperator::ToFloat
+            | BuiltinOperator::Ftoi => true,
             BuiltinOperator::Strlen
             | BuiltinOperator::Ord
             | BuiltinOperator::ToString
             | BuiltinOperator::Cat
-            | BuiltinOperator::Hash => false,
+            | BuiltinOperator::Hash
+            | BuiltinOperator::Min
+            | BuiltinOperator::Max => false,
         }
     }
 
@@ -91,6 +110,10 @@ impl BuiltinOperator {
             BuiltinOperator::ToNumber => "to_number",
             BuiltinOperator::Cat => "cat",
             BuiltinOperator::Hash => "hash",
+            BuiltinOperator::Min => "min",
+            BuiltinOperator::Max => "max",
+            BuiltinOperator::ToFloat => "to_float",
+            BuiltinOperator::Ftoi => "ftoi",
         }
     }
 
@@ -98,9 +121,11 @@ impl BuiltinOperator {
     /// lookup that distinguishes a built-in call from a UDF call when parsing
     /// a unified `call_expr` (any `name(args)`). A name that is not a built-in
     /// resolves to a UDF, which the typechecker validates against `.extern fn`.
+    /// `min` and `max` are keywords, which no `call_expr` names: the grammar
+    /// gives their calls a rule of their own (`extremum_call`).
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 7] = [
+        const VALUE_BUILTINS: [BuiltinOperator; 11] = [
             BuiltinOperator::Strlen,
             BuiltinOperator::Substr,
             BuiltinOperator::Ord,
@@ -108,6 +133,10 @@ impl BuiltinOperator {
             BuiltinOperator::ToNumber,
             BuiltinOperator::Cat,
             BuiltinOperator::Hash,
+            BuiltinOperator::Min,
+            BuiltinOperator::Max,
+            BuiltinOperator::ToFloat,
+            BuiltinOperator::Ftoi,
         ];
         VALUE_BUILTINS.into_iter().find(|op| op.keyword() == name)
     }
@@ -119,8 +148,17 @@ impl BuiltinOperator {
     pub fn arity(self) -> Arity {
         let params = self.param_allowed_types().len();
         match self {
-            BuiltinOperator::Hash => Arity::AtLeast(params),
-            _ => Arity::Exactly(params),
+            BuiltinOperator::Hash | BuiltinOperator::Min | BuiltinOperator::Max => {
+                Arity::AtLeast(params)
+            }
+            BuiltinOperator::Strlen
+            | BuiltinOperator::Substr
+            | BuiltinOperator::Ord
+            | BuiltinOperator::ToString
+            | BuiltinOperator::ToNumber
+            | BuiltinOperator::Cat
+            | BuiltinOperator::ToFloat
+            | BuiltinOperator::Ftoi => Arity::Exactly(params),
         }
     }
 
@@ -169,6 +207,31 @@ impl BuiltinOperator {
             DataType::String,
             DataType::Bool,
         ];
+        const NUMBERS: &[DataType] = &[
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Float64,
+        ];
+        const TO_FLOAT_INPUTS: &[DataType] = &[
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::String,
+        ];
         match self {
             BuiltinOperator::Strlen => &[&[DataType::String]],
             BuiltinOperator::Substr => {
@@ -179,20 +242,27 @@ impl BuiltinOperator {
             BuiltinOperator::ToNumber => &[&[DataType::String]],
             BuiltinOperator::Cat => &[&[DataType::String], &[DataType::String]],
             BuiltinOperator::Hash => &[HASH_INPUTS],
+            BuiltinOperator::Min | BuiltinOperator::Max => &[NUMBERS, NUMBERS],
+            BuiltinOperator::ToFloat => &[TO_FLOAT_INPUTS],
+            BuiltinOperator::Ftoi => &[&[DataType::Float32, DataType::Float64]],
         }
     }
 
-    /// Return type produced by this built-in.
+    /// The type a call answers, or `None` for a built-in that answers a
+    /// value of its operands' one type (`min`, `max`).
     #[must_use]
-    pub fn ret_type(self) -> DataType {
+    pub fn ret_type(self) -> Option<DataType> {
         match self {
-            BuiltinOperator::Strlen | BuiltinOperator::Ord | BuiltinOperator::ToNumber => {
-                DataType::Int32
-            }
+            BuiltinOperator::Strlen
+            | BuiltinOperator::Ord
+            | BuiltinOperator::ToNumber
+            | BuiltinOperator::Ftoi => Some(DataType::Int32),
             BuiltinOperator::Substr | BuiltinOperator::ToString | BuiltinOperator::Cat => {
-                DataType::String
+                Some(DataType::String)
             }
-            BuiltinOperator::Hash => DataType::UInt64,
+            BuiltinOperator::Hash => Some(DataType::UInt64),
+            BuiltinOperator::ToFloat => Some(DataType::Float64),
+            BuiltinOperator::Min | BuiltinOperator::Max => None,
         }
     }
 }
@@ -300,6 +370,10 @@ mod tests {
     #[case(BuiltinOperator::ToNumber)]
     #[case(BuiltinOperator::Cat)]
     #[case(BuiltinOperator::Hash)]
+    #[case(BuiltinOperator::Min)]
+    #[case(BuiltinOperator::Max)]
+    #[case(BuiltinOperator::ToFloat)]
+    #[case(BuiltinOperator::Ftoi)]
     fn keyword_round_trips_through_from_keyword(#[case] op: BuiltinOperator) {
         assert_eq!(BuiltinOperator::from_keyword(op.keyword()), Some(op));
     }
@@ -316,28 +390,57 @@ mod tests {
     /// Per-op signature: keyword, arity, and return type, bundled in one
     /// row per op so the three tables cannot drift apart.
     #[rstest]
-    #[case(BuiltinOperator::Strlen, "strlen", Arity::Exactly(1), DataType::Int32)]
-    #[case(BuiltinOperator::Substr, "substr", Arity::Exactly(3), DataType::String)]
-    #[case(BuiltinOperator::Ord, "ord", Arity::Exactly(1), DataType::Int32)]
+    #[case(
+        BuiltinOperator::Strlen,
+        "strlen",
+        Arity::Exactly(1),
+        Some(DataType::Int32)
+    )]
+    #[case(
+        BuiltinOperator::Substr,
+        "substr",
+        Arity::Exactly(3),
+        Some(DataType::String)
+    )]
+    #[case(BuiltinOperator::Ord, "ord", Arity::Exactly(1), Some(DataType::Int32))]
     #[case(
         BuiltinOperator::ToString,
         "to_string",
         Arity::Exactly(1),
-        DataType::String
+        Some(DataType::String)
     )]
     #[case(
         BuiltinOperator::ToNumber,
         "to_number",
         Arity::Exactly(1),
-        DataType::Int32
+        Some(DataType::Int32)
     )]
-    #[case(BuiltinOperator::Cat, "cat", Arity::Exactly(2), DataType::String)]
-    #[case(BuiltinOperator::Hash, "hash", Arity::AtLeast(1), DataType::UInt64)]
+    #[case(BuiltinOperator::Cat, "cat", Arity::Exactly(2), Some(DataType::String))]
+    #[case(
+        BuiltinOperator::Hash,
+        "hash",
+        Arity::AtLeast(1),
+        Some(DataType::UInt64)
+    )]
+    #[case(BuiltinOperator::Min, "min", Arity::AtLeast(2), None)]
+    #[case(BuiltinOperator::Max, "max", Arity::AtLeast(2), None)]
+    #[case(
+        BuiltinOperator::ToFloat,
+        "to_float",
+        Arity::Exactly(1),
+        Some(DataType::Float64)
+    )]
+    #[case(
+        BuiltinOperator::Ftoi,
+        "ftoi",
+        Arity::Exactly(1),
+        Some(DataType::Int32)
+    )]
     fn operator_signature(
         #[case] op: BuiltinOperator,
         #[case] keyword: &str,
         #[case] arity: Arity,
-        #[case] ret: DataType,
+        #[case] ret: Option<DataType>,
     ) {
         assert_eq!(op.keyword(), keyword);
         assert_eq!(op.arity(), arity);
@@ -366,6 +469,31 @@ mod tests {
             assert!(!types.iter().any(|t| matches!(t, DataType::FixedTuple(_))));
         }
         assert_eq!(BuiltinOperator::Strlen.param_types(1), None);
+    }
+
+    /// `min` and `max` take numbers alone, and `to_float` a number or a
+    /// string: no built-in orders strings or converts a bool.
+    #[test]
+    fn extrema_take_numbers_and_to_float_a_string_too() {
+        for op in [BuiltinOperator::Min, BuiltinOperator::Max] {
+            for index in [0, 1, 5] {
+                let types = op.param_types(index).unwrap();
+                assert!(types.contains(&DataType::Int8));
+                assert!(types.contains(&DataType::Float64));
+                assert!(!types.contains(&DataType::String));
+                assert!(!types.contains(&DataType::Bool));
+            }
+            assert!(BuiltinCall::new(op, args(1), Span::DUMMY).is_err());
+            assert!(BuiltinCall::new(op, args(3), Span::DUMMY).is_ok());
+        }
+        let types = BuiltinOperator::ToFloat.param_types(0).unwrap();
+        assert!(types.contains(&DataType::String));
+        assert!(types.contains(&DataType::UInt64));
+        assert!(!types.contains(&DataType::Bool));
+        assert_eq!(
+            BuiltinOperator::Ftoi.param_types(0).unwrap(),
+            [DataType::Float32, DataType::Float64]
+        );
     }
 
     /// A variadic built-in takes any number of arguments from its least,
