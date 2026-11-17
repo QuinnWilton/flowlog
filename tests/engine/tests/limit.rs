@@ -1,0 +1,229 @@
+//! A commit a row budget (`.limitsize`) stops, end to end: what the
+//! engine reports, what it publishes beside the report, and that it ends.
+
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use flowlog_engine_tests::limit_count;
+use flowlog_runtime::limit::Refused;
+use flowlog_runtime::limit::Standing;
+use flowlog_runtime::limit::Stop;
+
+/// Long enough for any of these programs on a loaded machine, and short
+/// beside a loop that never ends.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Runs `scenario` on a thread of its own and returns what it returns.
+///
+/// # Panics
+///
+/// Panics if `scenario` panics, or has not returned within [`PATIENCE`]:
+/// an engine that keeps deriving after a stop would hold a test forever.
+fn within_patience<T: Send + 'static>(scenario: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, wait) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(scenario());
+    });
+    wait.recv_timeout(PATIENCE)
+        .expect("the scenario ends, and without a panic")
+}
+
+/// Commits `Seed(0)` and the probes to a fresh engine of `workers`, which
+/// its budget stops, and returns the engine with the stop.
+fn stopped(
+    workers: usize,
+) -> (
+    limit_count::IncrementalEngine,
+    Stop<limit_count::IncrementalResults>,
+) {
+    let mut engine = limit_count::IncrementalEngine::new(workers);
+    engine.insert_seed(vec![(0,)]);
+    engine.insert_probe(vec![(1,), (1_000_000,)]);
+    match engine.try_commit() {
+        Err(Refused::Stopped(stop)) => (engine, *stop),
+        other => panic!("the budget stops the commit: {other:?}"),
+    }
+}
+
+/// The rows a commit's changes leave, sorted.
+///
+/// # Panics
+///
+/// Panics at a change that is not one insertion: a first commit only
+/// inserts, each row once.
+fn rows<R: Ord + Clone>(changes: &[(R, i32)]) -> Vec<R> {
+    let mut rows: Vec<R> = changes
+        .iter()
+        .map(|(row, weight)| {
+            assert_eq!(*weight, 1, "a first commit inserts each row once");
+            row.clone()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// A stop names the relation past its budget, the rows it held, and the
+/// budget.
+#[test]
+fn a_stop_reports_the_relation_its_rows_and_its_budget() {
+    for workers in [1, 4] {
+        let stop = within_patience(move || stopped(workers).1);
+        assert_eq!(stop.exceeded.relation, "Count", "{workers} workers");
+        assert_eq!(stop.exceeded.limit, 50);
+        assert!(stop.exceeded.rows > 50, "{:?}", stop.exceeded);
+    }
+}
+
+/// The limited relation is published with the stop: rows of the relation
+/// and no others, past its budget, with none skipped below its last.
+#[test]
+fn a_stop_publishes_a_prefix_of_the_limited_relation() {
+    for workers in [1, 4] {
+        let stop = within_patience(move || stopped(workers).1);
+        let count = rows(&stop.results.count);
+        assert!(count.len() > 50, "{workers} workers: {} rows", count.len());
+        let expected: Vec<(i32,)> = (0..).map(|x| (x,)).take(count.len()).collect();
+        assert_eq!(count, expected);
+        assert_eq!(usize::try_from(stop.results.count_size), Ok(count.len()));
+    }
+}
+
+/// Every loop is cut, so one with no budget and no last row ends too,
+/// and leaves rows of its relation only.
+#[test]
+fn a_stop_ends_a_loop_that_has_no_budget() {
+    let stop = within_patience(|| stopped(1).1);
+    let step = rows(&stop.results.step);
+    assert!(!step.is_empty());
+    let expected: Vec<(i32,)> = (0..).map(|x| (2 * x,)).take(step.len()).collect();
+    assert_eq!(step, expected);
+}
+
+/// Each output's standing follows from how its rules read the loops that
+/// were cut.
+#[test]
+fn a_stop_says_what_each_outputs_rows_are_worth() {
+    let stop = within_patience(|| stopped(1).1);
+    assert_eq!(
+        stop.standing,
+        vec![
+            ("Count", Standing::Prefix),
+            ("Step", Standing::Prefix),
+            ("Seen", Standing::Whole),
+            ("Even", Standing::Prefix),
+            ("Absent", Standing::Withheld),
+            ("Total", Standing::Withheld),
+            ("Top", Standing::Bound),
+            ("Above", Standing::Withheld),
+            ("Unreached", Standing::Withheld),
+        ]
+    );
+}
+
+/// A relation no cut loop reaches is whole, and one that only gains rows
+/// from a cut loop holds rows the whole relation has.
+#[test]
+fn a_stop_publishes_whole_and_prefix_relations() {
+    let stop = within_patience(|| stopped(1).1);
+    assert_eq!(rows(&stop.results.seen), vec![(0,)]);
+    let even = rows(&stop.results.even);
+    assert!(even.len() > 25, "{} rows", even.len());
+    let expected: Vec<(i32,)> = (0..).map(|x| (2 * x,)).take(even.len()).collect();
+    assert_eq!(even, expected);
+}
+
+/// A lattice relation over a cut loop is published as its best value so
+/// far: here the greatest row the count reached.
+#[test]
+fn a_stop_publishes_a_lattice_relations_best_value_so_far() {
+    let stop = within_patience(|| stopped(1).1);
+    let greatest = rows(&stop.results.count)
+        .last()
+        .copied()
+        .expect("Count has rows");
+    assert_eq!(rows(&stop.results.top), vec![(0, greatest.0)]);
+}
+
+/// What negates, counts, or reads a best-so-far value of a cut relation
+/// is not published: `Absent(1000000)` was derived, since the count had
+/// not reached it, and the count's whole relation holds it.
+#[test]
+fn a_stop_withholds_what_needs_a_cut_relation_whole() {
+    let stop = within_patience(|| stopped(1).1);
+    assert_eq!(stop.results.absent, vec![]);
+    assert_eq!(stop.results.total, vec![]);
+    assert_eq!(stop.results.total_size, 0);
+    assert_eq!(stop.results.above, vec![]);
+    assert_eq!(stop.results.unreached, vec![]);
+}
+
+/// After a stop the engine holds the fixpoint of no input, so it takes
+/// no other commit, and says which relation stopped it.
+#[test]
+fn a_commit_after_a_stop_is_refused() {
+    let refusals = within_patience(|| {
+        let (mut engine, _) = stopped(1);
+        let mut refusals = Vec::new();
+        for _ in 0..2 {
+            engine.insert_seed(vec![(7,)]);
+            refusals.push(engine.try_commit());
+        }
+        refusals
+    });
+    for refusal in refusals {
+        match refusal {
+            Err(Refused::AfterStop(exceeded)) => {
+                assert_eq!(exceeded.relation, "Count");
+                assert_eq!(exceeded.limit, 50);
+            }
+            other => panic!("a commit after a stop is refused: {other:?}"),
+        }
+    }
+}
+
+/// `commit` has no way to report a stop, and panics with it.
+#[test]
+fn commit_panics_at_a_stop() {
+    let panic = within_patience(|| {
+        thread::spawn(|| {
+            let mut engine = limit_count::IncrementalEngine::new(1);
+            engine.insert_seed(vec![(0,)]);
+            // The engine is leaked: dropping it while unwinding is not
+            // what this test is about.
+            let results =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.commit()));
+            std::mem::forget(engine);
+            results
+                .map(|_| ())
+                .map_err(|panic| panic.downcast_ref::<String>().cloned().unwrap_or_default())
+        })
+        .join()
+        .expect("the thread catches the panic")
+    });
+    let message = panic.expect_err("the budget stops the commit");
+    assert!(
+        message.starts_with("relation `Count` outgrew its limit of 50 rows"),
+        "{message}"
+    );
+}
+
+/// An engine whose relations stay within their budgets commits as one
+/// without budgets does, epoch after epoch.
+#[test]
+fn a_commit_within_every_budget_returns_its_results() {
+    let results = within_patience(|| {
+        let mut engine = limit_count::IncrementalEngine::new(2);
+        engine.insert_probe(vec![(3,)]);
+        let first = engine
+            .try_commit()
+            .expect("no loop has a row to count from");
+        engine.insert_probe(vec![(4,)]);
+        let second = engine.try_commit().expect("nor has it now");
+        (first, second)
+    });
+    assert_eq!(rows(&results.0.absent), vec![(3,)]);
+    assert_eq!(rows(&results.1.absent), vec![(4,)]);
+    assert_eq!(results.0.total, vec![((0,), 1)]);
+}

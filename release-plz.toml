@@ -22,3 +22,8 @@ changelog_include = [
 name = "flowlog-visualizer"
 release = false
 publish = false
+
+[[package]]
+name = "flowlog-engine-tests"
+release = false
+publish = false

@@ -8,8 +8,9 @@ use crate::Node;
 use crate::error::ParseError;
 
 /// `.limitsize R(n=N)`: the target relation and the most rows it may
-/// hold. An engine that honours it stops a solve as the relation grows
-/// past them, as Soufflé's `.limitsize` does.
+/// hold. An engine that honours it ends every loop of a solve once the
+/// relation has grown past them (`docs/design/limitsize.md`), where
+/// Soufflé's `.limitsize` ends the relation's own.
 #[derive(Debug, Clone, Educe)]
 #[educe(PartialEq, Eq)]
 pub(crate) struct LimitSizeDirective {

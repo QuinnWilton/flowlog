@@ -8,9 +8,10 @@
 //!
 //! A relation held to a number of rows (`.limitsize`) is counted as it is
 //! derived (`flowlog_codegen`'s `limit`); once one outgrows its budget,
-//! every worker stops stepping, and the commit reports it rather than
-//! returning results. The epoch is then left part way, so every later
-//! commit reports the same stop.
+//! every loop is cut and ends at one of its rounds, so the epoch ends as
+//! any other does, and the commit reports the relation with what the
+//! engine derived beside it (`flowlog_runtime::limit::Stop`). What it holds
+//! then is the fixpoint of no input, so every later commit is refused.
 
 use flowlog_codegen::Skeleton;
 use flowlog_codegen::input_field_ident;
@@ -61,7 +62,7 @@ pub(crate) fn gen_lib_incremental_engine(
         uses_ord,
     );
     let clear_staged_body = gen_clear_staged_body(&non_nullary_edbs, &nullary_edbs);
-    let commit_body = gen_commit_body(program, &non_nullary_edbs, &nullary_edbs);
+    let commit_body = gen_commit_body(program, &non_nullary_edbs, &nullary_edbs, skeleton);
     let drop_body = gen_drop_body();
     let staging_methods = gen_staging_methods(&non_nullary_edbs, &nullary_edbs);
 
@@ -106,16 +107,17 @@ pub(crate) fn gen_lib_incremental_engine(
             pub fn commit(&mut self) -> IncrementalResults {
                 match self.try_commit() {
                     Ok(results) => results,
-                    Err(exceeded) => panic!("{exceeded}"),
+                    Err(refused) => panic!("{refused}"),
                 }
             }
 
             /// Applies staged updates as one epoch and returns output
-            /// deltas, or the relation that outgrew the rows its
-            /// `.limitsize` holds it to, which stopped the epoch part way.
-            /// A stopped epoch never completes, so once one is stopped,
-            /// every later commit is refused with the same relation and
-            /// applies nothing.
+            /// deltas; or, when a relation outgrows the rows its
+            /// `.limitsize` holds it to, that relation beside what the
+            /// engine derived before every loop ended, which is not the
+            /// epoch's output (`flowlog_runtime::limit::Stop` says what it
+            /// is). Once a commit is stopped, every later one is refused
+            /// with the same relation and applies nothing.
             ///
             /// # Panics
             ///
@@ -123,7 +125,10 @@ pub(crate) fn gen_lib_incremental_engine(
             /// an update before committing.
             pub fn try_commit(
                 &mut self,
-            ) -> Result<IncrementalResults, ::flowlog_runtime::limit::LimitExceeded> {
+            ) -> Result<
+                IncrementalResults,
+                ::flowlog_runtime::limit::Refused<IncrementalResults>,
+            > {
                 assert!(
                     self.in_txn,
                     "IncrementalEngine::commit called with no active transaction; \
@@ -132,7 +137,7 @@ pub(crate) fn gen_lib_incremental_engine(
                 self.in_txn = false;
                 if let Some(exceeded) = self.limits.exceeded() {
                     self.clear_staged();
-                    return Err(exceeded);
+                    return Err(::flowlog_runtime::limit::Refused::AfterStop(exceeded));
                 }
                 #commit_body
             }
@@ -332,6 +337,12 @@ fn gen_new_body(
         rel.limitsize().map(|rows| quote! { (#name, #rows) })
     });
 
+    // Only a dataflow that counts budgets names `limits`.
+    let limits_capture = skeleton
+        .derived
+        .is_some()
+        .then(|| quote! { let limits = limits.clone(); });
+
     let worker_closure =
         gen_worker_closure(program, non_nullary_edbs, nullary_edbs, skeleton, uses_ord);
 
@@ -348,7 +359,7 @@ fn gen_new_body(
         let worker_thread = ::std::thread::spawn({
             let barrier = barrier.clone();
             let shared_txn = shared_txn.clone();
-            let limits = limits.clone();
+            #limits_capture
             #(#slot_clones_for_thread)*
             #emitter_captures
 
@@ -489,10 +500,7 @@ fn gen_worker_closure(
                     }
                     TxnAction::Quit => {
                         inputs.close_dynamic();
-                        // An epoch a budget stopped is left part way:
-                        // finishing it would derive what the budget
-                        // refused.
-                        while probe.less_than(&time_stamp) && !limits.is_exceeded() {
+                        while probe.less_than(&time_stamp) {
                             worker.step();
                         }
                         barrier.wait();
@@ -547,6 +555,7 @@ fn gen_commit_body(
     program: &Program,
     non_nullary_edbs: &[&Relation],
     nullary_edbs: &[&Relation],
+    skeleton: &Skeleton,
 ) -> TokenStream {
     let stage_moves: Vec<TokenStream> = non_nullary_edbs
         .iter()
@@ -578,6 +587,7 @@ fn gen_commit_body(
 
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
+    let stop = gen_stop(program, skeleton);
 
     quote! {
         #(#stage_moves)*
@@ -597,18 +607,69 @@ fn gen_commit_body(
         // stay allocated while the engine waits for the next transaction.
         #(#release_rows)*
 
-        // The workers stopped part way: what they published is not the
-        // epoch's output.
-        if let Some(exceeded) = self.limits.exceeded() {
-            return Err(exceeded);
-        }
-
         #(#drain_blocks)*
+
+        #stop
 
         Ok(IncrementalResults {
             #(#result_field_names),*
         })
     }
+}
+
+/// Returns the statements that end a commit a budget stopped, after the
+/// outputs are drained into their fields: they decide each relation's
+/// standing, empty the fields of the withheld ones, and return the stop.
+/// Nothing when the dataflow counts no budget.
+fn gen_stop(program: &Program, skeleton: &Skeleton) -> Option<TokenStream> {
+    let derived = skeleton.derived.as_ref()?;
+    // The table has one entry per relation, in `relations` order.
+    let position = |rel: &Relation| {
+        program
+            .relations()
+            .iter()
+            .position(|other| other.fingerprint() == rel.fingerprint())
+            .expect("an output is a relation of its program")
+    };
+    let mut withholds = Vec::new();
+    for rel in program.output_idbs() {
+        let (field, position) = (results_field_ident(rel), position(rel));
+        withholds.push(quote! {
+            let #field = if standings[#position] == Standing::Withheld {
+                Default::default()
+            } else {
+                #field
+            };
+        });
+    }
+    for rel in program.printsize_idbs() {
+        let (field, position) = (printsize_field_ident(rel), position(rel));
+        withholds.push(quote! {
+            let #field = if standings[#position] == Standing::Withheld { 0 } else { #field };
+        });
+    }
+    let standing = program.idbs().into_iter().map(|rel| {
+        let (name, position) = (rel.raw_name(), position(rel));
+        quote! { (#name, standings[#position]) }
+    });
+    let result_field_names = gen_result_field_names(program);
+    Some(quote! {
+        if let Some(exceeded) = self.limits.exceeded() {
+            use ::flowlog_runtime::limit::Standing;
+            let standings =
+                ::flowlog_runtime::limit::standings(#derived, &self.limits.cut_loops());
+            #(#withholds)*
+            return Err(::flowlog_runtime::limit::Refused::Stopped(Box::new(
+                ::flowlog_runtime::limit::Stop {
+                    exceeded,
+                    results: IncrementalResults {
+                        #(#result_field_names),*
+                    },
+                    standing: vec![#(#standing),*],
+                },
+            )));
+        }
+    })
 }
 
 /// Binds this commit's weighted deltas and independent count deltas.

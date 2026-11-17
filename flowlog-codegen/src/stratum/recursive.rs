@@ -139,7 +139,7 @@ impl Codegen {
             self.gen_relation_bindings(stratum, index, &mut recursion, plan_graph)?;
 
         // Phase 5: feedback, `recursive_X_var.set(next_X)`.
-        let set_stmts = self.gen_feedback(stratum, &recursion, plan_graph)?;
+        let set_stmts = self.gen_feedback(stratum, index, &recursion, plan_graph)?;
 
         // Phase 6: leave. Last, as its operators are built last in the plan
         // graph.
@@ -284,10 +284,12 @@ impl Codegen {
 
     /// Returns `recursive_X_var.set(next_X);` for each feedback relation of
     /// `stratum`, in order, feeding its completed binding in `recursion`
-    /// back into the loop.
+    /// back into the loop; through the loop's cut when the engine counts
+    /// budgets, the cut of the stratum at `index` in evaluation order.
     fn gen_feedback(
         &self,
         stratum: &StratumPlanner,
+        index: usize,
         recursion: &Recursion,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Vec<TokenStream>, CodegenError> {
@@ -299,6 +301,7 @@ impl Codegen {
                     "feedback relation fingerprint 0x{fp:016x} has no variable"
                 ))
             })?;
+            let fed = self.gen_limit_cut(*fp, index, next, plan_graph);
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.recursive_resultsin_operator(
                     self.display_name(*fp),
@@ -307,7 +310,7 @@ impl Codegen {
                 );
             });
             let var_name = format_ident!("{}_var", variable);
-            stmts.push(quote! { #var_name.set(#next.clone()); });
+            stmts.push(quote! { #var_name.set(#fed); });
         }
         Ok(stmts)
     }

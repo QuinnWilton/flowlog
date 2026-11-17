@@ -9,6 +9,7 @@ members = [
     "flowlog-compiler",
     "flowlog-profiler",
     "flowlog-visualizer",
+    "tests/engine",
 ]
 resolver = "2"
 

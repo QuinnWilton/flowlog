@@ -461,6 +461,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flowlog-engine-tests"
+version = "0.0.0"
+dependencies = [
+ "flowlog-build",
+ "flowlog-runtime",
+]
+
+[[package]]
 name = "flowlog-parser"
 version = "0.4.0"
 dependencies = [

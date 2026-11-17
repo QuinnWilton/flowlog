@@ -1,0 +1,57 @@
+// A count with no last row: only its budget ends it. `Step` counts too,
+// with no budget of its own, so it ends only if every loop is cut.
+
+.decl Seed(x: int32) mutable
+.input Seed
+.decl Probe(x: int32) mutable
+.input Probe
+
+.decl Count(x: int32)
+.output Count
+.printsize Count
+.limitsize Count(n=50)
+Count(x) :- Seed(x).
+Count(x + 1) :- Count(x).
+
+.decl Step(x: int32)
+.output Step
+Step(x) :- Seed(x).
+Step(x + 2) :- Step(x).
+
+// Whole: derived from no loop.
+.decl Seen(x: int32)
+.output Seen
+Seen(x) :- Seed(x).
+
+// Prefix: gains rows as `Count` does.
+.decl Even(x: int32)
+.output Even
+Even(x) :- Count(x), x % 2 = 0.
+
+// Withheld: a row here says `Count` lacks it, which a prefix cannot.
+.decl Absent(x: int32)
+.output Absent
+Absent(x) :- Probe(x), !Count(x).
+
+// Withheld: a count of a prefix is no count of the relation.
+.decl Total(n: int32)
+.output Total
+.printsize Total
+Total(n) :- n = count : { Count(_) }.
+
+// Bound: the greatest row so far, where the relation has no greatest.
+.decl Top(k: int32, x: max<int32>)
+.output Top
+Top(0, x) :- Count(x).
+
+// Withheld: it reads a bound's value as if it were the relation's.
+.decl Above(x: int32)
+.output Above
+Above(x) :- Top(_, x).
+
+// Withheld, though the prefix it negates is of a relation nothing outputs.
+.decl Reached(x: int32)
+Reached(x) :- Count(x).
+.decl Unreached(x: int32)
+.output Unreached
+Unreached(x) :- Probe(x), !Reached(x).

@@ -350,6 +350,19 @@ impl PlanGraph {
         );
     }
 
+    /// Registers the cut of `variable`, a relation's binding, on its way
+    /// back into its loop when the engine counts budgets (`.limitsize`):
+    /// one operator, which feeds the binding back under the same name.
+    pub fn cut_operator(&mut self, name: String, variable: String) {
+        self.push_node(
+            format!("{name}: cut"),
+            vec![variable.clone()],
+            Some(variable),
+            1,
+            None,
+        );
+    }
+
     pub fn recursive_enter_operator(
         &mut self,
         input_variable_name: String,

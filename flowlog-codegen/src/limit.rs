@@ -1,9 +1,10 @@
 //! Row budgets (`.limitsize`), when the engine honours them
 //! (`Config::limitsize`): each limited relation's last binding counted
-//! into the engine's `limits` as it is derived, and the step loop's stop
-//! once one grows past its budget. The frontend binds `limits`, a
-//! `flowlog_runtime::limit::Limits` made of [`limited_relations`] in order,
-//! wherever the dataflow and the step loop are spliced.
+//! into the engine's `limits` as it is derived, every loop's feedback cut
+//! once one grows past its budget, and the table an engine decides each
+//! relation's standing from after such a stop. The frontend binds
+//! `limits`, a `flowlog_runtime::limit::Limits` made of
+//! [`limited_relations`] in order, wherever the dataflow is spliced.
 //!
 //! A relation's last binding unions every earlier one (its seed), so its
 //! changes sum to the relation's rows; counting an earlier binding too
@@ -13,8 +14,15 @@
 //! binding there keeps every iteration's answer until the fold after the
 //! loop, so each answer counts, and its count can pass the rows it ends
 //! with.
+//!
+//! Every loop is cut, not only a limited relation's: a loop that reads a
+//! relation cut short need not end either, and a stop is the end of the
+//! engine's work, so no loop has reason to go on.
+
+use std::collections::BTreeSet;
 
 use flowlog_common::collections::HashMap;
+use flowlog_parser::Predicate;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use flowlog_planner::planner::StratumPlanner;
@@ -92,10 +100,109 @@ impl Codegen {
         quote! { limits.counted(#index, #rows) }
     }
 
-    /// Returns the step loop's condition to keep stepping while no relation
-    /// has outgrown its budget, or `None` when nothing is counted.
-    pub(crate) fn gen_limit_stop(&self) -> Option<TokenStream> {
-        (!self.limits.is_empty()).then(|| quote! { && !limits.is_exceeded() })
+    /// Returns `next`, the binding of relation `idb_fp` that the loop of
+    /// the stratum at `stratum` feeds back, through the loop's cut when
+    /// the engine counts budgets; `next` itself otherwise.
+    pub(crate) fn gen_limit_cut(
+        &self,
+        idb_fp: u64,
+        stratum: usize,
+        next: &Ident,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> TokenStream {
+        if self.limits.is_empty() {
+            return quote! { #next.clone() };
+        }
+        with_plan_graph(plan_graph, |plan_graph| {
+            plan_graph.cut_operator(self.display_name(idb_fp), next.to_string());
+        });
+        quote! { limits.cut(#stratum, #next.clone()) }
+    }
+
+    /// Returns the table an engine decides each relation's standing from
+    /// after a stop, a `&[flowlog_runtime::limit::Derived]` with one entry
+    /// per relation in `Program::relations` order, inputs among them, which
+    /// no loop derives; or `None` when nothing is counted, and so nothing
+    /// ever stops.
+    ///
+    /// A relation's loops are the recursive `strata` that bind it, by
+    /// position: the index its feedback is cut under.
+    pub(crate) fn gen_derived(&self, strata: &[StratumPlanner]) -> Option<TokenStream> {
+        if self.limits.is_empty() {
+            return None;
+        }
+        let relations = self.program.relations();
+        let positions: HashMap<&str, usize> = relations
+            .iter()
+            .enumerate()
+            .map(|(position, rel)| (rel.name(), position))
+            .collect();
+        let entries = relations.iter().map(|rel| {
+            let fp = rel.fingerprint();
+            // A recursive stratum that nothing leaves has no loop.
+            let loops = strata.iter().enumerate().filter_map(|(index, stratum)| {
+                let binds = stratum.is_recursive()
+                    && !stratum.recursion_leave_collections().is_empty()
+                    && stratum.relation_bindings().contains_key(&fp);
+                binds.then_some(index)
+            });
+            // Ordered, so that the table is the same on every build.
+            let mut reads = BTreeSet::new();
+            let mut needs = BTreeSet::new();
+            for rule in self.program.rules() {
+                if rule.head().name() == rel.name() {
+                    body_reads(rule.rhs(), false, &positions, &mut reads, &mut needs);
+                }
+            }
+            let name = rel.raw_name();
+            let lattice = rel.lattice().is_some();
+            let (reads, needs) = (reads.iter(), needs.iter());
+            quote! {
+                ::flowlog_runtime::limit::Derived {
+                    name: #name,
+                    lattice: #lattice,
+                    loops: &[#(#loops),*],
+                    reads: &[#(#reads),*],
+                    needs: &[#(#needs),*],
+                }
+            }
+        });
+        Some(quote! { &[#(#entries),*] })
+    }
+}
+
+/// Adds the relations `body` reads, by their position in `positions`, to
+/// `reads`, or to `needs` for a relation the body must read whole: one it
+/// negates, and, under `whole`, every one, as the body of an aggregate
+/// does.
+///
+/// # Panics
+///
+/// Panics at an atom of a relation with no position: the parser declares
+/// every relation a rule reads.
+fn body_reads(
+    body: &[Predicate],
+    whole: bool,
+    positions: &HashMap<&str, usize>,
+    reads: &mut BTreeSet<usize>,
+    needs: &mut BTreeSet<usize>,
+) {
+    for predicate in body {
+        let (atom, whole) = match predicate {
+            Predicate::PositiveAtom(atom) => (atom, whole),
+            Predicate::NegativeAtom(atom) => (atom, true),
+            Predicate::Compare(_) => continue,
+            Predicate::Aggregate(aggregate) => {
+                body_reads(aggregate.body(), true, positions, reads, needs);
+                continue;
+            }
+        };
+        let position = positions[atom.name()];
+        if whole {
+            needs.insert(position);
+        } else {
+            reads.insert(position);
+        }
     }
 }
 
@@ -233,15 +340,90 @@ mod tests {
                 assert_eq!(counted.to_string(), "rows");
             }
         }
-        assert!(codegen.gen_limit_stop().is_none());
+        assert!(codegen.gen_derived(strata).is_none());
+        let cut = codegen
+            .gen_limit_cut(0, 0, &Ident::new("next_r", Span::call_site()), &mut None)
+            .to_string();
+        assert_eq!(cut, quote! { next_r.clone() }.to_string());
     }
 
+    /// Every loop's feedback passes through its stratum's cut, a limited
+    /// relation's or not.
     #[test]
-    fn the_step_loop_stops_once_a_budget_is_exceeded() {
+    fn a_loop_feeds_back_through_its_strata_cut() {
         let (codegen, _) = seeded(PROGRAM, true);
+        let cut = codegen
+            .gen_limit_cut(0, 3, &Ident::new("next_r", Span::call_site()), &mut None)
+            .to_string();
         assert_eq!(
-            codegen.gen_limit_stop().map(|stop| stop.to_string()),
-            Some(quote! { && !limits.is_exceeded() }.to_string())
+            cut,
+            quote! { limits.cut(3usize, next_r.clone()) }.to_string()
         );
+    }
+
+    /// A relation's entry names its loop, the relations its rules read
+    /// rows of, and apart from them the ones they negate or aggregate,
+    /// whether or not anything outputs it: `Reach` and `Far` are not
+    /// outputs, and `Leaf`'s standing depends on both.
+    #[test]
+    fn a_derived_relation_names_its_loops_and_what_its_rules_read() {
+        const SOURCE: &str = ".decl Edge(x: int32, y: int32) mutable\n.input Edge\n\
+            .decl Reach(x: int32, y: int32)\n.limitsize Reach(n=10)\n\
+            Reach(x, y) :- Edge(x, y).\nReach(x, z) :- Reach(x, y), Edge(y, z).\n\
+            .decl Far(x: int32, d: max<int32>)\nFar(x, y) :- Reach(x, y).\n\
+            .decl Leaf(x: int32)\n.output Leaf\n\
+            Leaf(y) :- Reach(_, y), !Reach(y, _), Far(y, _).\n\
+            .decl Fan(x: int32, n: int32)\n.output Fan\n\
+            Fan(x, n) :- Leaf(x), n = count : { Reach(x, _) }.\n";
+        let (codegen, planner) = seeded(SOURCE, true);
+        let strata = planner.strata();
+        let reach = fingerprint(&codegen, "Reach");
+        let looped = strata
+            .iter()
+            .position(|stratum| {
+                stratum.is_recursive() && stratum.relation_bindings().contains_key(&reach)
+            })
+            .expect("Reach has a loop");
+        let table = codegen.gen_derived(strata).expect("counted").to_string();
+        let expected = quote! {
+            &[
+                ::flowlog_runtime::limit::Derived {
+                    name: "Edge",
+                    lattice: false,
+                    loops: &[],
+                    reads: &[],
+                    needs: &[],
+                },
+                ::flowlog_runtime::limit::Derived {
+                    name: "Reach",
+                    lattice: false,
+                    loops: &[#looped],
+                    reads: &[0usize, 1usize],
+                    needs: &[],
+                },
+                ::flowlog_runtime::limit::Derived {
+                    name: "Far",
+                    lattice: true,
+                    loops: &[],
+                    reads: &[1usize],
+                    needs: &[],
+                },
+                ::flowlog_runtime::limit::Derived {
+                    name: "Leaf",
+                    lattice: false,
+                    loops: &[],
+                    reads: &[1usize, 2usize],
+                    needs: &[1usize],
+                },
+                ::flowlog_runtime::limit::Derived {
+                    name: "Fan",
+                    lattice: false,
+                    loops: &[],
+                    reads: &[3usize],
+                    needs: &[1usize],
+                }
+            ]
+        };
+        assert_eq!(table, expected.to_string());
     }
 }

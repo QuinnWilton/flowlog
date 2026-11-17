@@ -140,6 +140,82 @@ impl Lattice for LexLoop {
     }
 }
 
+// =============================================================================
+// Round
+// =============================================================================
+
+/// A time as the epoch it belongs to and the round of that epoch's loop
+/// it is: what a row budget counts by, and a stopped loop is cut at
+/// (`limit`). A time outside any loop is round 0 of its epoch, and an
+/// engine that runs once has the one epoch 0.
+pub trait Round: Timestamp {
+    /// The time's epoch.
+    fn epoch(&self) -> Epoch;
+
+    /// The time's round within its epoch.
+    fn round(&self) -> Iteration;
+}
+
+impl Round for Once {
+    #[inline]
+    fn epoch(&self) -> Epoch {
+        0
+    }
+
+    #[inline]
+    fn round(&self) -> Iteration {
+        0
+    }
+}
+
+impl Round for Epoch {
+    #[inline]
+    fn epoch(&self) -> Epoch {
+        *self
+    }
+
+    #[inline]
+    fn round(&self) -> Iteration {
+        0
+    }
+}
+
+impl Round for OnceLoop {
+    #[inline]
+    fn epoch(&self) -> Epoch {
+        0
+    }
+
+    #[inline]
+    fn round(&self) -> Iteration {
+        self.inner
+    }
+}
+
+impl Round for EpochLoop {
+    #[inline]
+    fn epoch(&self) -> Epoch {
+        self.outer
+    }
+
+    #[inline]
+    fn round(&self) -> Iteration {
+        self.inner
+    }
+}
+
+impl Round for LexLoop {
+    #[inline]
+    fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    #[inline]
+    fn round(&self) -> Iteration {
+        self.iteration
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -208,5 +284,18 @@ mod tests {
             0
         );
         assert_eq!(<LexLoop as Refines<Epoch>>::summarize(at(2, 9)), 2);
+    }
+
+    /// Every time names its epoch and round: none outside a loop, and the
+    /// one epoch of an engine that runs once.
+    #[test]
+    fn a_time_names_its_epoch_and_round() {
+        assert_eq!((().epoch(), ().round()), (0, 0));
+        assert_eq!((7_u32.epoch(), 7_u32.round()), (7, 0));
+        let once: OnceLoop = Product::new((), 4);
+        assert_eq!((once.epoch(), once.round()), (0, 4));
+        let mutable: EpochLoop = Product::new(7, 4);
+        assert_eq!((mutable.epoch(), mutable.round()), (7, 4));
+        assert_eq!((at(7, 4).epoch(), at(7, 4).round()), (7, 4));
     }
 }

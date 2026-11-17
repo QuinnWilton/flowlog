@@ -28,10 +28,10 @@ pub struct Config {
     /// after the run drains; incremental: after each transaction commits). A
     /// non-zero interval additionally re-dumps the in-flight tables mid-run.
     pub metrics_flush_interval_ms: u64,
-    /// Whether the engine stops a commit as a relation grows past the rows
-    /// its `.limitsize` holds it to. Only an engine that reports the stop to
-    /// its caller sets it (library mode's incremental engine); every other
-    /// derives such a relation whole.
+    /// Whether the engine cuts a commit's loops once a relation has grown
+    /// past the rows its `.limitsize` holds it to. Only an engine that
+    /// reports the stop to its caller sets it (library mode's incremental
+    /// engine); every other derives such a relation whole.
     pub limitsize: bool,
 }
 
@@ -85,8 +85,8 @@ impl Config {
         self.metrics_flush_interval_ms
     }
 
-    /// Returns `true` when the engine stops a commit as a relation grows
-    /// past its `.limitsize`.
+    /// Returns `true` when the engine cuts a commit's loops once a relation
+    /// has grown past its `.limitsize`.
     pub fn limitsize_enabled(&self) -> bool {
         self.limitsize
     }

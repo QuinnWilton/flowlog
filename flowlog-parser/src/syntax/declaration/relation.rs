@@ -370,7 +370,8 @@ impl Relation {
     }
 
     /// The most rows the relation may hold (`.limitsize`): an engine that
-    /// honours it stops a solve as the relation grows past them.
+    /// honours it ends every loop of a solve once the relation has grown
+    /// past them.
     #[must_use]
     #[inline]
     pub fn limitsize(&self) -> Option<u64> {
