@@ -17,6 +17,7 @@
 //! down to a join) reads only the variables bound there, so a partial
 //! binding it drops has no extension the rule could derive a row from.
 
+use flowlog_common::collections::HashSet;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::DataType;
@@ -113,7 +114,7 @@ impl Codegen {
         for expr in exprs {
             self.arithmetic_checks(expr, string_intern, types, resolve_var, &mut checks)?;
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::default();
         checks.retain(|check| seen.insert(check.to_string()));
         Ok((!checks.is_empty()).then(|| quote! { #( #checks )&&* }))
     }

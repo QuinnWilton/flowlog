@@ -9,8 +9,8 @@
 //!
 //! The hasher is FxHash: its seed is fixed, and it is several times faster
 //! than SipHash over the planner's keys (expressions, atom signatures,
-//! canonical forms), which it hashes whole and often. Planning argus's
-//! largest program spent nearly half its time in SipHash.
+//! canonical forms), which it hashes whole and often. Planning a program
+//! of three hundred rules spent nearly half its time in SipHash.
 
 use std::hash::BuildHasherDefault;
 
