@@ -226,6 +226,12 @@ against what a first commit of the same inputs would be, and stopped at the
 same round. Outside a loop a time is an epoch, and the count is the rows the
 relation ends the commit with.
 
+A time is tested by the counter that sees the frontier pass it, and, for
+whatever a counter has not yet been scheduled to test when an epoch ends,
+by the engine as it finishes the epoch (`Limits::close`): a relation first
+past its budget in an epoch's last round is reported by the commit that ran
+the round, never by the next.
+
 A loop's rounds only gain rows (a lattice relation only gains keys), so a
 round holds no more than the fixpoint does. A relation is therefore stopped
 if and only if its fixpoint is past its budget, or the fixpoint does not

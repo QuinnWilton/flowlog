@@ -26,7 +26,8 @@ use crate::tuple_tokens;
 /// in an incremental engine `ProbeHandle` for `dataflow` and the epoch's
 /// `time_stamp` for `step_loop` and `metrics_write`; and when the engine
 /// honours row budgets (`Config::limitsize`), `limits` for `dataflow` (see
-/// `limit`).
+/// `limit`). Such a frontend also calls `limits.close` with each epoch its
+/// `step_loop` has finished, before it reads whether the epoch was stopped.
 pub struct Skeleton {
     /// File-level declarations: `type Ts` when there is a `dataflow`, and the
     /// profiler's structs and ops const.

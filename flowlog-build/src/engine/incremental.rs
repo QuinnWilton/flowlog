@@ -404,8 +404,15 @@ fn gen_worker_closure(
         step_loop,
         metrics_write,
         publish,
+        derived,
         ..
     } = skeleton;
+    // The epoch the step loop finished is the one before `time_stamp`,
+    // which the commit advanced the inputs to. A counter tests a time when
+    // it is next scheduled, which the step loop does not wait for.
+    let limits_close = derived
+        .is_some()
+        .then(|| quote! { limits.close(time_stamp - 1); });
 
     let inputs_new_args = program
         .edbs()
@@ -491,6 +498,7 @@ fn gen_worker_closure(
                         inputs.advance_dynamic_to(time_stamp);
                         inputs.flush_dynamic();
                         #step_loop
+                        #limits_close
 
                         #metrics_write
 

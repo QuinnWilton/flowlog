@@ -13,7 +13,9 @@
 //! are counted by the time they change at, and a time's count is tested
 //! once no worker can change it ([`Counted`] for [`Mutable`]): inside a
 //! loop that is each round's rows, as the loop would hold them if it had
-//! been run on the epoch's inputs from nothing.
+//! been run on the epoch's inputs from nothing. An engine that has
+//! finished an epoch says so ([`Limits::close`]), which tests whatever of
+//! the epoch a counter has not yet been scheduled to test.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -141,6 +143,11 @@ impl<T: Round> Counted<T> for Mutable {
         D: Clone + 'static,
     {
         let limits = limits.clone();
+        limits.0.budgets[index]
+            .settled
+            .lock()
+            .expect("count poisoned")
+            .restarts = T::RESTARTS;
         rows.inner
             .unary_frontier(Pipeline, "Limit", move |_, _| {
                 // The frontier last settled against: an activation that
@@ -171,7 +178,7 @@ impl<T: Round> Counted<T> for Mutable {
                     if changes.is_empty() && settled.as_ref() == Some(&frontier) {
                         return;
                     }
-                    limits.settle(index, &changes, &frontier, T::RESTARTS);
+                    limits.settle(index, &changes, &frontier);
                     settled = Some(frontier);
                 }
             })
@@ -326,21 +333,56 @@ impl Limits {
     /// Adds `changes`, rows by the time they changed at, to the relation
     /// at `index`, and tests every time `frontier` has passed, recording
     /// the stop when one holds more rows than the relation's budget.
-    /// `restarts` is the times' [`Round::RESTARTS`].
     fn settle(
         &self,
         index: usize,
         changes: &[((Epoch, Iteration), i64)],
         frontier: &[(Epoch, Iteration)],
-        restarts: bool,
     ) {
         let budget = &self.0.budgets[index];
         let mut settled = budget.settled.lock().expect("count poisoned");
         for ((epoch, round), rows) in changes {
             settled.add(*epoch, *round, *rows);
         }
-        if let Some(held) = settled.settle(frontier, restarts, budget.rows) {
+        if let Some(held) = settled.settle(frontier, budget.rows) {
             self.stop(index, held);
+        }
+    }
+
+    /// Tests every time of `epoch` and of the epochs before it that has
+    /// not been tested yet, for every relation, in the budgets' order,
+    /// recording the stop when one holds more rows than its relation's
+    /// budget.
+    ///
+    /// For a worker to call once its dataflow has finished `epoch`: every
+    /// output's frontier has passed it, so every change of it has been
+    /// counted, on every worker. A counter tests a time when it is next
+    /// scheduled after its frontier passed the time, which the end of an
+    /// epoch does not wait for; without this call a relation first past
+    /// its budget in an epoch's last round could be reported by the next
+    /// commit instead. Calling it again, or from every worker, changes
+    /// nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while it held a relation's count.
+    pub fn close(&self, epoch: Epoch) {
+        // Every time of a later epoch, and no time of this one: `None`
+        // past the last epoch, where no time is left at all.
+        let frontier: Vec<(Epoch, Iteration)> = epoch
+            .checked_add(1)
+            .map(|next| (next, 0))
+            .into_iter()
+            .collect();
+        for (index, budget) in self.0.budgets.iter().enumerate() {
+            let held = budget
+                .settled
+                .lock()
+                .expect("count poisoned")
+                .settle(&frontier, budget.rows);
+            if let Some(held) = held {
+                self.stop(index, held);
+            }
         }
     }
 
@@ -482,6 +524,9 @@ struct Settled {
     closed: Vec<i64>,
     /// The changes of each epoch the frontier has not passed, by round.
     open: BTreeMap<Epoch, Vec<i64>>,
+    /// Whether a later epoch computes its rounds again
+    /// ([`Round::RESTARTS`] of the times the relation is counted at).
+    restarts: bool,
     /// How many rounds of the earliest open epoch have been tested.
     tested: usize,
     /// The rows the relation holds at the last round tested.
@@ -504,19 +549,13 @@ impl Settled {
 
     /// Tests every time `frontier` has passed and that was not tested
     /// before, in order, and returns the rows held at the first one found
-    /// holding more than `budget`. `restarts` is the times'
-    /// [`Round::RESTARTS`].
+    /// holding more than `budget`.
     ///
     /// A time's rows are the changes at every time before or at it. Where
     /// rounds restart, that is the changes at the same or an earlier round
     /// of the same or an earlier epoch; elsewhere, every change of an
     /// earlier epoch and the changes up to the round in its own.
-    fn settle(
-        &mut self,
-        frontier: &[(Epoch, Iteration)],
-        restarts: bool,
-        budget: u64,
-    ) -> Option<i64> {
+    fn settle(&mut self, frontier: &[(Epoch, Iteration)], budget: u64) -> Option<i64> {
         while let Some((&epoch, rounds)) = self.open.first_key_value() {
             let earliest = frontier.iter().map(|(epoch, _)| *epoch).min();
             // Past the last round with a change, a time holds what that
@@ -548,7 +587,7 @@ impl Settled {
                 return None;
             }
             let (_, rounds) = self.open.pop_first()?;
-            if restarts {
+            if self.restarts {
                 if self.closed.len() < rounds.len() {
                     self.closed.resize(rounds.len(), 0);
                 }
@@ -987,9 +1026,13 @@ mod tests {
 
     // --- Rows that can be retracted ---
 
-    /// The changes `(epoch, round, rows)` added to a fresh count.
-    fn settled(changes: &[(Epoch, Iteration, i64)]) -> Settled {
-        let mut settled = Settled::default();
+    /// The changes `(epoch, round, rows)` added to a fresh count, of
+    /// times whose rounds restart or do not.
+    fn settled(restarts: bool, changes: &[(Epoch, Iteration, i64)]) -> Settled {
+        let mut settled = Settled {
+            restarts,
+            ..Settled::default()
+        };
         for (epoch, round, rows) in changes {
             settled.add(*epoch, *round, *rows);
         }
@@ -1000,12 +1043,12 @@ mod tests {
     /// then a worker may still retract what another inserted.
     #[test]
     fn a_round_is_tested_once_the_frontier_has_passed_it() {
-        let mut count = settled(&[(1, 0, 2), (1, 1, 2)]);
-        assert_eq!(count.settle(&[(1, 1)], true, 3), None);
+        let mut count = settled(true, &[(1, 0, 2), (1, 1, 2)]);
+        assert_eq!(count.settle(&[(1, 1)], 3), None);
         count.add(1, 1, -1);
-        assert_eq!(count.settle(&[(1, 2)], true, 3), None);
+        assert_eq!(count.settle(&[(1, 2)], 3), None);
         count.add(1, 2, 1);
-        assert_eq!(count.settle(&[(1, 3)], true, 3), Some(4));
+        assert_eq!(count.settle(&[(1, 3)], 3), Some(4));
     }
 
     /// A round's rows are the changes of every round up to it, so a
@@ -1013,8 +1056,8 @@ mod tests {
     /// the rows of that round.
     #[test]
     fn the_first_round_past_the_budget_stops_the_commit() {
-        let mut count = settled(&[(1, 0, 2), (1, 1, 2), (1, 2, 5)]);
-        assert_eq!(count.settle(&[(1, 9)], true, 3), Some(4));
+        let mut count = settled(true, &[(1, 0, 2), (1, 1, 2), (1, 2, 5)]);
+        assert_eq!(count.settle(&[(1, 9)], 3), Some(4));
     }
 
     /// An epoch the frontier has left is tested to its last round.
@@ -1023,17 +1066,17 @@ mod tests {
     #[case::a_later_epoch(&[(2, 0)])]
     #[case::no_time_at_all(&[])]
     fn an_epoch_the_frontier_has_left_is_tested_whole(#[case] frontier: &[(Epoch, Iteration)]) {
-        let mut count = settled(&[(1, 0, 2), (1, 4, 2)]);
-        assert_eq!(count.settle(frontier, true, 3), Some(4));
+        let mut count = settled(true, &[(1, 0, 2), (1, 4, 2)]);
+        assert_eq!(count.settle(frontier, 3), Some(4));
     }
 
     /// Nothing is tested while the frontier is at an earlier epoch than
     /// the changes.
     #[test]
     fn an_epoch_the_frontier_has_not_reached_is_not_tested() {
-        let mut count = settled(&[(2, 0, 9)]);
-        assert_eq!(count.settle(&[(1, 5)], true, 3), None);
-        assert_eq!(count.settle(&[(2, 1)], true, 3), Some(9));
+        let mut count = settled(true, &[(2, 0, 9)]);
+        assert_eq!(count.settle(&[(1, 5)], 3), None);
+        assert_eq!(count.settle(&[(2, 1)], 3), Some(9));
     }
 
     /// Where rounds restart, a later epoch's round holds the changes of
@@ -1044,36 +1087,77 @@ mod tests {
     #[test]
     fn a_later_epoch_is_counted_round_by_round_where_rounds_restart() {
         // Three rows at round 0, two more at round 1, one more at round 2.
-        let mut count = settled(&[(1, 0, 3), (1, 1, 2), (1, 2, 1)]);
-        assert_eq!(count.settle(&[(2, 0)], true, 6), None);
+        let mut count = settled(true, &[(1, 0, 3), (1, 1, 2), (1, 2, 1)]);
+        assert_eq!(count.settle(&[(2, 0)], 6), None);
         // The next epoch swaps rows: one in at round 0, one out at round 2.
         count.add(2, 0, 1);
-        assert_eq!(count.settle(&[(2, 1)], true, 6), None);
+        assert_eq!(count.settle(&[(2, 1)], 6), None);
         count.add(2, 2, -1);
-        assert_eq!(count.settle(&[(3, 0)], true, 6), None);
+        assert_eq!(count.settle(&[(3, 0)], 6), None);
         // One more row at round 1 makes seven by round 1, though the
         // relation ends the epoch with seven only from then on.
         count.add(3, 1, 1);
-        assert_eq!(count.settle(&[(3, 2)], true, 6), Some(7));
+        assert_eq!(count.settle(&[(3, 2)], 6), Some(7));
     }
 
     /// Where rounds do not restart, a later epoch counts on from every
     /// change of the epochs before it, whatever their rounds.
     #[test]
     fn a_later_epoch_counts_on_from_the_last_where_rounds_do_not_restart() {
-        let mut count = settled(&[(1, 0, 1), (1, 5, 2)]);
-        assert_eq!(count.settle(&[(2, 0)], false, 3), None);
+        let mut count = settled(false, &[(1, 0, 1), (1, 5, 2)]);
+        assert_eq!(count.settle(&[(2, 0)], 3), None);
         count.add(2, 0, 1);
-        assert_eq!(count.settle(&[(2, 1)], false, 3), Some(4));
+        assert_eq!(count.settle(&[(2, 1)], 3), Some(4));
     }
 
     /// Epochs with changes settle in order, the earlier one whole before
     /// any round of the later.
     #[test]
     fn epochs_settle_in_order() {
-        let mut count = settled(&[(1, 0, 3), (2, 0, -2), (2, 1, 3)]);
-        assert_eq!(count.settle(&[(2, 1)], true, 3), None);
-        assert_eq!(count.settle(&[(2, 2)], true, 3), Some(4));
+        let mut count = settled(true, &[(1, 0, 3), (2, 0, -2), (2, 1, 3)]);
+        assert_eq!(count.settle(&[(2, 1)], 3), None);
+        assert_eq!(count.settle(&[(2, 2)], 3), Some(4));
+    }
+
+    /// Closing an epoch tests what no counter was scheduled to test: a
+    /// round past the budget is found though no frontier was ever
+    /// settled against, once, and an epoch still to come is left alone.
+    #[test]
+    fn closing_an_epoch_tests_what_is_left_of_it() {
+        let limits = Limits::new(&[("Reach", 3), ("Dist", 3)]);
+        {
+            let mut reach = limits.0.budgets[0].settled.lock().expect("count");
+            reach.restarts = true;
+            reach.add(1, 0, 2);
+            reach.add(2, 0, 2);
+            let mut dist = limits.0.budgets[1].settled.lock().expect("count");
+            dist.add(2, 0, 9);
+        }
+        limits.close(0);
+        limits.close(1);
+        assert_eq!(limits.exceeded(), None);
+        limits.close(2);
+        assert_eq!(
+            limits.exceeded(),
+            Some(LimitExceeded {
+                relation: "Reach".to_string(),
+                rows: 4,
+                limit: 3
+            })
+        );
+    }
+
+    /// The last epoch closes too, though no epoch follows it.
+    #[test]
+    fn the_last_epoch_closes() {
+        let limits = Limits::new(&[("Reach", 3)]);
+        limits.0.budgets[0]
+            .settled
+            .lock()
+            .expect("count")
+            .add(Epoch::MAX, 0, 4);
+        limits.close(Epoch::MAX);
+        assert_eq!(limits.exceeded().map(|exceeded| exceeded.rows), Some(4));
     }
 
     /// Runs one dataflow over `workers` workers, each of which counts
