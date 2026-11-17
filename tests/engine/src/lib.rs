@@ -6,8 +6,9 @@
 macro_rules! program {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        // A program need not use every item its engine offers.
-        #[allow(dead_code, missing_docs)]
+        // A program need not use every item its engine offers, and these
+        // tests are of what generated code does, not of how it reads.
+        #[allow(dead_code, missing_docs, clippy::all)]
         pub mod $name {
             include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
         }
@@ -17,4 +18,17 @@ macro_rules! program {
 program!(
     /// A count that never ends, held to 50 rows, and what reads it.
     limit_count
+);
+program!(
+    /// A closure held to six rows, over edges that come and go.
+    limit_swap
+);
+program!(
+    /// Shortest distances over static edges, held to three nodes.
+    limit_dist_static
+);
+program!(
+    /// Shortest distances over edges that come and go, held to three
+    /// nodes.
+    limit_dist_mutable
 );

@@ -149,6 +149,12 @@ impl Lattice for LexLoop {
 /// (`limit`). A time outside any loop is round 0 of its epoch, and an
 /// engine that runs once has the one epoch 0.
 pub trait Round: Timestamp {
+    /// Whether a later epoch computes each round again, so that a round
+    /// follows only the same and earlier rounds of earlier epochs
+    /// ([`EpochLoop`]); otherwise every time of an earlier epoch comes
+    /// before every time of a later one.
+    const RESTARTS: bool;
+
     /// The time's epoch.
     fn epoch(&self) -> Epoch;
 
@@ -157,6 +163,8 @@ pub trait Round: Timestamp {
 }
 
 impl Round for Once {
+    const RESTARTS: bool = false;
+
     #[inline]
     fn epoch(&self) -> Epoch {
         0
@@ -169,6 +177,8 @@ impl Round for Once {
 }
 
 impl Round for Epoch {
+    const RESTARTS: bool = false;
+
     #[inline]
     fn epoch(&self) -> Epoch {
         *self
@@ -181,6 +191,8 @@ impl Round for Epoch {
 }
 
 impl Round for OnceLoop {
+    const RESTARTS: bool = false;
+
     #[inline]
     fn epoch(&self) -> Epoch {
         0
@@ -193,6 +205,8 @@ impl Round for OnceLoop {
 }
 
 impl Round for EpochLoop {
+    const RESTARTS: bool = true;
+
     #[inline]
     fn epoch(&self) -> Epoch {
         self.outer
@@ -205,6 +219,8 @@ impl Round for EpochLoop {
 }
 
 impl Round for LexLoop {
+    const RESTARTS: bool = false;
+
     #[inline]
     fn epoch(&self) -> Epoch {
         self.epoch
@@ -297,5 +313,24 @@ mod tests {
         let mutable: EpochLoop = Product::new(7, 4);
         assert_eq!((mutable.epoch(), mutable.round()), (7, 4));
         assert_eq!((at(7, 4).epoch(), at(7, 4).round()), (7, 4));
+    }
+
+    /// Only a mutable loop's later epoch computes its rounds again; every
+    /// other time follows all of an earlier epoch's.
+    #[test]
+    fn only_a_mutable_loop_restarts_its_rounds() {
+        fn restarts<T: Round>() -> bool {
+            T::RESTARTS
+        }
+        assert_eq!(
+            [
+                restarts::<Once>(),
+                restarts::<Epoch>(),
+                restarts::<OnceLoop>(),
+                restarts::<LexLoop>(),
+                restarts::<EpochLoop>(),
+            ],
+            [false, false, false, false, true]
+        );
     }
 }

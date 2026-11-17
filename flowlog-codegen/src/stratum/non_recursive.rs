@@ -59,7 +59,8 @@ impl Codegen {
                 "`{name}` binds at a weight the stratifier does not give it",
             );
             self.global_fp_to_mutability.insert(*idb_fp, mutability);
-            let rows = self.gen_limit_count(*idb_fp, index, rows, &binding, plan_graph);
+            let rows =
+                self.gen_limit_count(*idb_fp, index, rows, mutability, &binding, plan_graph)?;
             bindings.push(quote! { let #binding = #rows; });
         }
         Ok(quote! { #(#prelude)* #(#bindings)* })

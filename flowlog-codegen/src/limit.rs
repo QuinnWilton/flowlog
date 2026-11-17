@@ -10,10 +10,9 @@
 //! changes sum to the relation's rows; counting an earlier binding too
 //! would count those rows twice. Inside a loop it is counted before the
 //! loop's feedback, so a fixpoint stops while it grows rather than once it
-//! leaves. A lattice relation in a static loop is the exception: its
-//! binding there keeps every iteration's answer until the fold after the
-//! loop, so each answer counts, and its count can pass the rows it ends
-//! with.
+//! leaves. A lattice relation of static rows is counted by key: its
+//! binding in a loop keeps every iteration's answer until the fold after
+//! the loop, where the relation holds one row a key.
 //!
 //! Every loop is cut, not only a limited relation's: a loop that reads a
 //! relation cut short need not end either, and a stop is the end of the
@@ -22,6 +21,7 @@
 use std::collections::BTreeSet;
 
 use flowlog_common::collections::HashMap;
+use flowlog_parser::Mutability;
 use flowlog_parser::Predicate;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
@@ -33,6 +33,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use crate::Codegen;
+use crate::CodegenError;
 
 /// The relations `program` holds to a number of rows, in declaration
 /// order: the budgets of an engine's `limits`, by position.
@@ -75,29 +76,42 @@ impl Codegen {
         }
     }
 
-    /// Returns `rows`, the binding of relation `idb_fp` that `stratum`
-    /// binds to `binding`, counted into `limits` when it is the relation's
-    /// last binding and the relation is limited; `rows` unchanged
-    /// otherwise.
+    /// Returns `rows`, the binding at weight `mutability` of relation
+    /// `idb_fp` that `stratum` binds to `binding`, counted into `limits`
+    /// when it is the relation's last binding and the relation is limited;
+    /// `rows` unchanged otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if a lattice relation has no declaration
+    /// or no declared min/max column.
     pub(crate) fn gen_limit_count(
         &self,
         idb_fp: u64,
         stratum: usize,
         rows: TokenStream,
+        mutability: Mutability,
         binding: &Ident,
         plan_graph: &mut Option<PlanGraph>,
-    ) -> TokenStream {
+    ) -> Result<TokenStream, CodegenError> {
         let Some(count) = self.limits.get(&idb_fp) else {
-            return rows;
+            return Ok(rows);
         };
         if count.stratum != stratum {
-            return rows;
+            return Ok(rows);
         }
         with_plan_graph(plan_graph, |plan_graph| {
             plan_graph.limit_operator(self.display_name(idb_fp), binding.to_string());
         });
         let index = count.index;
-        quote! { limits.counted(#index, #rows) }
+        // A static merge announces a better row and keeps the one before,
+        // so its rows are more than the relation holds; a signed merge
+        // retracts it.
+        if mutability == Mutability::Static && self.program.is_lattice(idb_fp) {
+            let split = self.lattice_split(idb_fp)?;
+            return Ok(quote! { limits.counted_keys(#index, #rows, #split) });
+        }
+        Ok(quote! { limits.counted(#index, #rows) })
     }
 
     /// Returns `next`, the binding of relation `idb_fp` that the loop of
@@ -277,7 +291,15 @@ mod tests {
         let binding = Ident::new("next_reach", Span::call_site());
         for stratum in &binds {
             let counted = codegen
-                .gen_limit_count(reach, *stratum, quote! { rows }, &binding, &mut None)
+                .gen_limit_count(
+                    reach,
+                    *stratum,
+                    quote! { rows },
+                    Mutability::Mutable,
+                    &binding,
+                    &mut None,
+                )
+                .expect("Reach is no lattice relation")
                 .to_string();
             let expected = if stratum == last {
                 quote! { limits.counted(0usize, rows) }
@@ -303,9 +325,11 @@ mod tests {
                 hop,
                 stratum,
                 quote! { rows },
+                Mutability::Mutable,
                 &Ident::new("hop", Span::call_site()),
                 &mut None,
             )
+            .expect("Hop is no lattice relation")
             .to_string();
         assert!(
             counted.contains("limits . counted (1usize , rows)"),
@@ -330,13 +354,16 @@ mod tests {
         let strata = planner.strata();
         for (stratum, planned) in strata.iter().enumerate() {
             for fp in planned.relation_bindings().keys() {
-                let counted = codegen.gen_limit_count(
-                    *fp,
-                    stratum,
-                    quote! { rows },
-                    &Ident::new("r", Span::call_site()),
-                    &mut None,
-                );
+                let counted = codegen
+                    .gen_limit_count(
+                        *fp,
+                        stratum,
+                        quote! { rows },
+                        Mutability::Mutable,
+                        &Ident::new("r", Span::call_site()),
+                        &mut None,
+                    )
+                    .expect("nothing is counted");
                 assert_eq!(counted.to_string(), "rows");
             }
         }
@@ -345,6 +372,43 @@ mod tests {
             .gen_limit_cut(0, 0, &Ident::new("next_r", Span::call_site()), &mut None)
             .to_string();
         assert_eq!(cut, quote! { next_r.clone() }.to_string());
+    }
+
+    /// A lattice relation is counted by key at a static weight, where its
+    /// binding keeps the rows it has bettered, and by row at a signed one,
+    /// where it retracts them.
+    // Cases: weight, counted.
+    #[rstest]
+    #[case::static_rows(
+        Mutability::Static,
+        quote! { limits.counted_keys(0usize, rows, |(x0, x1)| ((x0,), x1)) }
+    )]
+    #[case::mutable_rows(Mutability::Mutable, quote! { limits.counted(0usize, rows) })]
+    fn a_lattice_relation_is_counted_by_key_where_it_keeps_bettered_rows(
+        #[case] mutability: Mutability,
+        #[case] expected: TokenStream,
+    ) {
+        const SOURCE: &str = ".decl Edge(x: int32, y: int32) mutable\n.input Edge\n\
+            .decl Dist(x: int32, d: min<int32>)\n.output Dist\n.limitsize Dist(n=10)\n\
+            Dist(x, y) :- Edge(x, y).\n";
+        let (codegen, planner) = seeded(SOURCE, true);
+        let dist = fingerprint(&codegen, "Dist");
+        let stratum = planner
+            .strata()
+            .iter()
+            .rposition(|stratum| stratum.relation_bindings().contains_key(&dist))
+            .expect("Dist is bound");
+        let counted = codegen
+            .gen_limit_count(
+                dist,
+                stratum,
+                quote! { rows },
+                mutability,
+                &Ident::new("dist", Span::call_site()),
+                &mut None,
+            )
+            .expect("Dist has a min column");
+        assert_eq!(counted.to_string(), expected.to_string());
     }
 
     /// Every loop's feedback passes through its stratum's cut, a limited

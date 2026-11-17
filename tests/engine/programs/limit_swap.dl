@@ -1,0 +1,10 @@
+// A closure held to six rows, over edges that come and go.
+
+.decl Edge(x: int32, y: int32) mutable
+.input Edge
+
+.decl Reach(x: int32, y: int32)
+.output Reach
+.limitsize Reach(n=6)
+Reach(x, y) :- Edge(x, y).
+Reach(x, z) :- Reach(x, y), Edge(y, z).

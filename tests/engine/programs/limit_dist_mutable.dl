@@ -1,0 +1,11 @@
+// Shortest distances from node 1 over edges that come and go, held to
+// three nodes. A mutable loop replaces a distance with a shorter one.
+
+.decl Edge(x: int32, y: int32, w: int32) mutable
+.input Edge
+
+.decl Dist(x: int32, d: min<int32>)
+.output Dist
+.limitsize Dist(n=3)
+Dist(1, 0) :- Edge(1, _, _).
+Dist(y, d + w) :- Dist(x, d), Edge(x, y, w).

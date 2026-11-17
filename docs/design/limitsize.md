@@ -152,10 +152,14 @@ those in turn.
 
 What is the same on every run, for every worker count:
 
-- **Whether a commit stops**, apart from the two cases under "What a budget
-  is tested against". A commit stops exactly when some limited relation is
-  counted past its budget, which the cut does not influence until it has
-  happened.
+- **Whether a commit stops.** A commit stops exactly when some limited
+  relation holds more rows than its budget at a time the engine tests,
+  which is decided by the program and its inputs: the cut does not
+  influence a count until a stop has happened.
+- **The relation and the rows reported**, for a program with one limited
+  relation that can lose rows, or whose limited relations are in strata
+  that depend on each other in a chain: an earlier stratum's relation is
+  tested, round by round, before a later one's.
 - **Each relation's standing, given the loops cut.** It is a function of the
   program and of which loops lost a change.
 - **Soundness.** The table above holds wherever the cut falls.
@@ -167,10 +171,11 @@ What may differ between runs, and between worker counts:
   and loops in strata that do not depend on each other race.
 - **Which loops are cut at all.** A loop that finished just before the stop
   is whole on one run and may be short on the next.
-- **Which relation is reported**, when several are past their budgets:
-  the first to be noticed. A relation whose stratum depends on another
-  limited relation's is noticed after it.
-- **The rows reported** for the relation: at least its budget plus one.
+- **Which relation is reported**, when several are past their budgets in
+  one stratum, or in strata that do not depend on each other: the first to
+  be noticed.
+- **The rows reported** for a relation that only gains rows (see "What the
+  stop reports").
 
 A host must therefore read a stop's output only through statements that
 hold wherever the cut falls: the two directions above.
@@ -186,15 +191,50 @@ every later commit, and the host starts another engine to go on.
 
 ## What a budget is tested against
 
+The rows a relation **holds**: never rows on their way in or out. A
+relation that ends a commit within its budget is not stopped for the order
+its changes arrived in, on one worker or on several.
+
 Each limited relation is counted where its last stratum binds it, inside
-the loop when it has one: a worker adds the weights of every change the
-binding emits, so the count is the rows the relation holds so far, and the
-relation is past its budget as soon as that count is.
+the loop when it has one. How depends on whether its rows can be taken
+back.
 
-Two cases are known to count more than the rows the relation holds:
+**A relation that can lose rows** (any relation derived from a `mutable`
+input, and a lattice relation derived from an `append` one) is counted by
+the time of each change, and a time is tested once no worker can change it
+any more: once the frontier has passed it. A time's count is the sum of the
+changes at every time before or at it, which is the rows the relation holds
+at that time. Inside a loop a time is a round of an epoch, and its count is
+the rows the loop's round holds, as if the loop had been run from nothing on
+the epoch's inputs: so a commit after the first is tested round by round
+against what a first commit of the same inputs would be, and stopped at the
+same round. Outside a loop a time is an epoch, and the count is the rows the
+relation ends the commit with.
 
-- changes that cancel but reach the counter apart, in different rounds of
-  a later commit or on different workers, so that an insertion is counted
-  before the retraction that pays for it;
-- a lattice relation in a loop over static inputs, where each improvement
-  of a key's value is a row of its own until the loop is left.
+A loop's rounds only gain rows (a lattice relation only gains keys), so a
+round holds no more than the fixpoint does. A relation is therefore stopped
+if and only if its fixpoint is past its budget, or the fixpoint does not
+exist: the answer an engine gives that derives the relation whole and
+counts it afterwards, where there is a whole to derive.
+
+**A relation that only gains rows** (derived from static or `append` inputs)
+is counted as its rows arrive: its count only grows, so it is the rows the
+relation holds at every moment, and nothing is gained by waiting.
+
+**A lattice relation of static rows** announces a better value for a key
+without taking back the one before, and keeps them all until the loop is
+left, where it is folded to one row a key. It is counted by key, a key once,
+which is the rows it leaves the loop with.
+
+The price of testing only what a relation holds is that a stop comes at
+the end of a round, not in the middle of one. A single round that derives
+a great many rows derives all of them before the budget is tested, as a
+rule outside any loop always did.
+
+### What the stop reports
+
+`exceeded.rows` is, for a relation that can lose rows, the rows of the
+first round found holding more than the budget: the same on every run and
+for every worker count, and the rows an engine that tests each round after
+it would report. For a relation that only gains rows it is the rows that
+had arrived when a worker noticed: at least the budget plus one.

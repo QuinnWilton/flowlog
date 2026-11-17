@@ -1,0 +1,18 @@
+// Shortest distances from node 1 over static edges, held to three nodes.
+// A static loop announces each shorter distance and keeps the longer one
+// until the loop is left. `Tick` only makes the engine incremental.
+
+.decl Edge(x: int32, y: int32, w: int32)
+.input Edge
+.decl Tick(x: int32) mutable
+.input Tick
+
+.decl Dist(x: int32, d: min<int32>)
+.output Dist
+.limitsize Dist(n=3)
+Dist(1, 0) :- Edge(1, _, _).
+Dist(y, d + w) :- Dist(x, d), Edge(x, y, w).
+
+.decl Ticked(x: int32)
+.output Ticked
+Ticked(x) :- Tick(x).

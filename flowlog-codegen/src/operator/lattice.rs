@@ -120,6 +120,17 @@ impl Codegen {
         })
     }
 
+    /// Returns the closure that splits a row of relation `idb_fp` into its
+    /// key, every column but the declared min/max one, and that column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `idb_fp` has no declaration or no
+    /// declared min/max column.
+    pub(crate) fn lattice_split(&self, idb_fp: u64) -> Result<TokenStream, CodegenError> {
+        Ok(self.merge_args(idb_fp)?.split)
+    }
+
     /// Returns the aggregation kind and row split/merge closures for
     /// relation `idb_fp`'s declared min/max column.
     ///

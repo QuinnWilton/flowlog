@@ -6,27 +6,27 @@
 //! had derived, with each relation's [`Standing`].
 //! `docs/design/limitsize.md` is the contract of a stop.
 //!
-//! A relation's count is the sum of the weights of every change its
-//! binding has emitted, so it is the relation's rows so far: inside a loop,
-//! each iteration's changes, which sum to the rows derived until then.
-//!
-//! A row that replaces another, as a lattice relation's better value
-//! does, arrives as an insertion and a retraction that one activation of
-//! the operator before delivers together, in one batch or in two. A
-//! worker therefore adds what an activation hands it at once
-//! ([`Limits::counted`]): added a batch at a time, a relation holding
-//! exactly its budget would pass it between the two.
+//! A budget is tested against the rows a relation holds, never against
+//! rows on their way in or out. Rows that can only be added are counted
+//! as they arrive, since no count of them is ever taken back
+//! ([`Counted`] for [`Static`] and [`Append`]). Rows that can be retracted
+//! are counted by the time they change at, and a time's count is tested
+//! once no worker can change it ([`Counted`] for [`Mutable`]): inside a
+//! loop that is each round's rows, as the loop would hold them if it had
+//! been run on the epoch's inputs from nothing.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use differential_dataflow::AsCollection;
 use differential_dataflow::VecCollection;
+use rustc_hash::FxHashSet;
 use timely::dataflow::channels::pact::Pipeline;
 use timely::dataflow::operators::generic::Operator;
 use timely::progress::Timestamp;
@@ -71,27 +71,133 @@ impl Rows for Mutable {
 }
 
 // =============================================================================
+// Counted
+// =============================================================================
+
+/// A weight whose rows can be counted against a budget, at times `T`: how
+/// depends on whether the weight can take a row back.
+pub trait Counted<T: Timestamp>: Rows + Clone + 'static {
+    /// Applies the contract of [`Limits::counted`].
+    fn counted<'scope, D>(
+        limits: &Limits,
+        index: usize,
+        rows: VecCollection<'scope, T, D, Self>,
+    ) -> VecCollection<'scope, T, D, Self>
+    where
+        D: Clone + 'static;
+}
+
+/// Implements [`Counted`] for a weight that only adds rows: the count
+/// only grows, so it is the relation's rows at every moment, and is
+/// tested as each batch arrives.
+macro_rules! counted_as_it_arrives {
+    ($weight:ty) => {
+        impl<T: Timestamp> Counted<T> for $weight {
+            fn counted<'scope, D>(
+                limits: &Limits,
+                index: usize,
+                rows: VecCollection<'scope, T, D, Self>,
+            ) -> VecCollection<'scope, T, D, Self>
+            where
+                D: Clone + 'static,
+            {
+                let limits = limits.clone();
+                rows.inner
+                    .unary(Pipeline, "Limit", move |_, _| {
+                        move |input, output| {
+                            let mut rows = 0;
+                            input.for_each_time(|time, data| {
+                                let mut session = output.session(&time);
+                                for chunk in data {
+                                    rows +=
+                                        chunk.iter().map(|(_, _, diff)| diff.rows()).sum::<i64>();
+                                    session.give_container(chunk);
+                                }
+                            });
+                            limits.arrive(index, rows);
+                        }
+                    })
+                    .as_collection()
+            }
+        }
+    };
+}
+
+counted_as_it_arrives!(Static);
+counted_as_it_arrives!(Append);
+
+/// A signed weight's rows are counted by the time of each change. A
+/// time's count, every change at or before it added up, is the rows the
+/// relation holds at that time, and it is tested once the operator's
+/// frontier has passed the time: no worker has a change at it left to
+/// count then, whatever order the changes arrived in.
+impl<T: Round> Counted<T> for Mutable {
+    fn counted<'scope, D>(
+        limits: &Limits,
+        index: usize,
+        rows: VecCollection<'scope, T, D, Self>,
+    ) -> VecCollection<'scope, T, D, Self>
+    where
+        D: Clone + 'static,
+    {
+        let limits = limits.clone();
+        rows.inner
+            .unary_frontier(Pipeline, "Limit", move |_, _| {
+                // The frontier last settled against: an activation that
+                // brings no change and no progress has nothing to settle.
+                let mut settled: Option<Vec<(Epoch, Iteration)>> = None;
+                move |(input, frontier), output| {
+                    // The changes of this activation, by time: a run of
+                    // changes at one time is one entry.
+                    let mut changes: Vec<((Epoch, Iteration), i64)> = Vec::new();
+                    input.for_each_time(|time, data| {
+                        let mut session = output.session(&time);
+                        for chunk in data {
+                            for (_, time, diff) in chunk.iter() {
+                                let at = (time.epoch(), time.round());
+                                match changes.last_mut() {
+                                    Some((last, rows)) if *last == at => *rows += diff.rows(),
+                                    _ => changes.push((at, diff.rows())),
+                                }
+                            }
+                            session.give_container(chunk);
+                        }
+                    });
+                    let frontier: Vec<(Epoch, Iteration)> = frontier
+                        .frontier()
+                        .iter()
+                        .map(|time| (time.epoch(), time.round()))
+                        .collect();
+                    if changes.is_empty() && settled.as_ref() == Some(&frontier) {
+                        return;
+                    }
+                    limits.settle(index, &changes, &frontier, T::RESTARTS);
+                    settled = Some(frontier);
+                }
+            })
+            .as_collection()
+    }
+}
+
+// =============================================================================
 // Limits
 // =============================================================================
 
 /// The program's row budgets and the rows each limited relation holds,
 /// shared by every worker and the host.
 ///
-/// Workers count without synchronizing with each other: a count and the
-/// stop it causes are seen by the other workers soon, not at once, as
-/// each feeds a loop back. The host reads them once every worker has
-/// returned from the commit.
+/// Workers count without waiting for each other: a stop one causes is
+/// seen by the others soon, not at once, as each feeds a loop back. The
+/// host reads the stop once every worker has returned from the commit.
 #[derive(Clone, Debug)]
 pub struct Limits(Arc<Shared>);
 
 #[derive(Debug)]
 struct Shared {
     budgets: Vec<Budget>,
-    /// Each budget's relation's rows so far, by the budget's position.
-    held: Vec<AtomicI64>,
-    /// The position of the first budget a relation outgrew, or
-    /// [`Shared::NONE`].
-    exceeded: AtomicUsize,
+    /// The first budget a relation was found past, by position, with the
+    /// rows the relation held.
+    stop: OnceLock<(usize, i64)>,
     /// Where each loop's feedback is cut, by the loop's index, made as the
     /// workers build their dataflows.
     loops: Mutex<BTreeMap<usize, Arc<Mutex<Cut>>>>,
@@ -99,52 +205,51 @@ struct Shared {
 
 #[derive(Debug)]
 struct Budget {
-    relation: &'static str,
+    relation: String,
     rows: u64,
-}
-
-impl Shared {
-    const NONE: usize = usize::MAX;
+    /// The rows that have arrived, for a relation that only gains rows.
+    arrived: AtomicI64,
+    /// The rows by the time they changed at, for a relation that can
+    /// lose rows.
+    settled: Mutex<Settled>,
 }
 
 impl Limits {
     /// Limits holding each relation of `budgets` to its rows, each relation
     /// counted at its position there.
     #[must_use]
-    pub fn new(budgets: &[(&'static str, u64)]) -> Self {
+    pub fn new(budgets: &[(&str, u64)]) -> Self {
         Self(Arc::new(Shared {
             budgets: budgets
                 .iter()
-                .map(|&(relation, rows)| Budget { relation, rows })
+                .map(|&(relation, rows)| Budget {
+                    relation: relation.to_string(),
+                    rows,
+                    arrived: AtomicI64::new(0),
+                    settled: Mutex::default(),
+                })
                 .collect(),
-            held: budgets.iter().map(|_| AtomicI64::new(0)).collect(),
-            exceeded: AtomicUsize::new(Shared::NONE),
+            stop: OnceLock::new(),
             loops: Mutex::default(),
         }))
     }
 
-    /// Adds `updates`' weights to the rows of the relation at `index`, and
-    /// records the stop when they grow past its budget. A stop, once
-    /// recorded, is never replaced: the first relation to grow past its
-    /// budget is the one reported.
+    /// Returns `rows` unchanged, the binding of the relation at `index`,
+    /// with the rows it holds counted, and the stop recorded when they
+    /// are more than the relation's budget. A stop, once recorded, is
+    /// never replaced: the first relation found past its budget is the
+    /// one reported.
+    ///
+    /// The count is of rows held, whatever the weight ([`Counted`]): a
+    /// relation that ends a commit within its budget is not stopped for
+    /// the order its changes arrived in.
     ///
     /// # Panics
     ///
-    /// Panics if `index` is not a position of the budgets the limits were
-    /// made with: generated code counts only the relations it made them of.
-    pub fn count<D, T, R: Rows>(&self, index: usize, updates: &[(D, T, R)]) {
-        self.add(index, updates.iter().map(|(_, _, diff)| diff.rows()).sum());
-    }
-
-    /// Returns `rows` unchanged, its changes counted as
-    /// [`Self::count`] counts them, everything one activation delivers
-    /// added at once: a replacement's insertion is never counted ahead of
-    /// its retraction, however the two are batched.
-    ///
-    /// # Panics
-    ///
-    /// The dataflow panics as [`Self::count`] does for an `index` that is
-    /// not a budget's position.
+    /// The dataflow panics for an `index` that is not a position of the
+    /// budgets the limits were made with (generated code counts only the
+    /// relations it made them of), or if a thread panicked while it held
+    /// the relation's count.
     #[must_use]
     pub fn counted<'scope, T, D, R>(
         &self,
@@ -154,24 +259,119 @@ impl Limits {
     where
         T: Timestamp,
         D: Clone + 'static,
-        R: Rows + Clone + 'static,
+        R: Counted<T>,
+    {
+        R::counted(self, index, rows)
+    }
+
+    /// Returns `rows` unchanged, the binding of the relation at `index`,
+    /// counted as [`Self::counted`] counts it, but a row only when its
+    /// `key` is new to the worker: for a relation that announces a
+    /// better row for a key without taking the row before back, as a
+    /// lattice relation of static rows does, and so holds one row a key
+    /// however many it announced.
+    ///
+    /// Every row of one key must reach the same worker, as the rows a
+    /// lattice merge emits do. The keys are held for the dataflow's life.
+    ///
+    /// # Panics
+    ///
+    /// The dataflow panics as that of [`Self::counted`] does.
+    #[must_use]
+    pub fn counted_keys<'scope, T, D, K, V>(
+        &self,
+        index: usize,
+        rows: VecCollection<'scope, T, D, Static>,
+        mut key: impl FnMut(D) -> (K, V) + 'static,
+    ) -> VecCollection<'scope, T, D, Static>
+    where
+        T: Timestamp,
+        D: Clone + 'static,
+        K: Eq + Hash + 'static,
     {
         let limits = self.clone();
         rows.inner
             .unary(Pipeline, "Limit", move |_, _| {
+                let mut keys = FxHashSet::default();
                 move |input, output| {
                     let mut rows = 0;
                     input.for_each_time(|time, data| {
                         let mut session = output.session(&time);
                         for chunk in data {
-                            rows += chunk.iter().map(|(_, _, diff)| diff.rows()).sum::<i64>();
+                            for (row, ..) in chunk.iter() {
+                                rows += i64::from(keys.insert(key(row.clone()).0));
+                            }
                             session.give_container(chunk);
                         }
                     });
-                    limits.add(index, rows);
+                    limits.arrive(index, rows);
                 }
             })
             .as_collection()
+    }
+
+    /// Adds `rows` to the rows of the relation at `index`, one that only
+    /// gains rows, and records the stop when they pass its budget.
+    fn arrive(&self, index: usize, rows: i64) {
+        if rows == 0 {
+            return;
+        }
+        let budget = &self.0.budgets[index];
+        let held = budget.arrived.fetch_add(rows, Ordering::Relaxed) + rows;
+        if past(held, budget.rows) {
+            self.stop(index, held);
+        }
+    }
+
+    /// Adds `changes`, rows by the time they changed at, to the relation
+    /// at `index`, and tests every time `frontier` has passed, recording
+    /// the stop when one holds more rows than the relation's budget.
+    /// `restarts` is the times' [`Round::RESTARTS`].
+    fn settle(
+        &self,
+        index: usize,
+        changes: &[((Epoch, Iteration), i64)],
+        frontier: &[(Epoch, Iteration)],
+        restarts: bool,
+    ) {
+        let budget = &self.0.budgets[index];
+        let mut settled = budget.settled.lock().expect("count poisoned");
+        for ((epoch, round), rows) in changes {
+            settled.add(*epoch, *round, *rows);
+        }
+        if let Some(held) = settled.settle(frontier, restarts, budget.rows) {
+            self.stop(index, held);
+        }
+    }
+
+    /// Records that the relation at `index` holds `rows`, past its
+    /// budget, unless a stop is recorded already.
+    fn stop(&self, index: usize, rows: i64) {
+        // Only the first stop is kept; a later one failing to replace it
+        // is the point.
+        let _ = self.0.stop.set((index, rows));
+    }
+
+    /// Returns `true` if some relation has been found past its budget:
+    /// the check a worker makes for every batch a loop feeds back, so it
+    /// costs one load.
+    #[must_use]
+    #[inline]
+    pub fn is_exceeded(&self) -> bool {
+        self.0.stop.get().is_some()
+    }
+
+    /// The first relation found past its budget, with the rows it held
+    /// then, or `None` while every relation is within its budget.
+    #[must_use]
+    pub fn exceeded(&self) -> Option<LimitExceeded> {
+        let (index, rows) = *self.0.stop.get()?;
+        let budget = &self.0.budgets[index];
+        Some(LimitExceeded {
+            relation: budget.relation.clone(),
+            rows,
+            limit: budget.rows,
+        })
     }
 
     /// Returns `rows`, what the loop `index` feeds back into one of its
@@ -256,46 +456,113 @@ impl Limits {
             .map(|(index, _)| *index)
             .collect()
     }
+}
 
-    /// Adds `rows` to the rows of the relation at `index`, recording the
-    /// stop when they grow past its budget.
-    fn add(&self, index: usize, rows: i64) {
+/// Returns `true` if `held` rows are more than a budget of `rows`.
+fn past(held: i64, rows: u64) -> bool {
+    u64::try_from(held).is_ok_and(|held| held > rows)
+}
+
+// =============================================================================
+// Settled
+// =============================================================================
+
+/// A relation's signed changes by the time they happened at, summed as
+/// far as the frontier allows: the rows the relation holds at each time
+/// that no worker can change any more.
+///
+/// A time is an epoch and a round of it ([`Round`]). Epochs settle in
+/// order: the rounds of the earliest epoch with changes are tested as the
+/// frontier passes them, and once it has passed the epoch whole, the
+/// epoch's changes join `closed`, which every later epoch counts from.
+#[derive(Debug, Default)]
+struct Settled {
+    /// The changes of every closed epoch, by round. Where a later epoch
+    /// does not compute its rounds again, one entry: their sum.
+    closed: Vec<i64>,
+    /// The changes of each epoch the frontier has not passed, by round.
+    open: BTreeMap<Epoch, Vec<i64>>,
+    /// How many rounds of the earliest open epoch have been tested.
+    tested: usize,
+    /// The rows the relation holds at the last round tested.
+    held: i64,
+}
+
+impl Settled {
+    /// Adds a change of `rows` at `round` of `epoch`.
+    fn add(&mut self, epoch: Epoch, round: Iteration, rows: i64) {
         if rows == 0 {
             return;
         }
-        let held = self.0.held[index].fetch_add(rows, Ordering::Relaxed) + rows;
-        if u64::try_from(held).is_ok_and(|held| held > self.0.budgets[index].rows) {
-            // Only the first stop is kept; a later one failing to replace
-            // it is the point.
-            let _ = self.0.exceeded.compare_exchange(
-                Shared::NONE,
-                index,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        let rounds = self.open.entry(epoch).or_default();
+        let round = round as usize;
+        if rounds.len() <= round {
+            rounds.resize(round + 1, 0);
         }
+        rounds[round] += rows;
     }
 
-    /// Returns `true` if some relation has grown past its budget: the
-    /// check a worker makes for every batch a loop feeds back, so it costs
-    /// one load.
-    #[must_use]
-    #[inline]
-    pub fn is_exceeded(&self) -> bool {
-        self.0.exceeded.load(Ordering::Relaxed) != Shared::NONE
-    }
-
-    /// The first relation to grow past its budget, with the rows it held
-    /// when read, or `None` while every relation is within its budget.
-    #[must_use]
-    pub fn exceeded(&self) -> Option<LimitExceeded> {
-        let index = self.0.exceeded.load(Ordering::Relaxed);
-        let budget = self.0.budgets.get(index)?;
-        Some(LimitExceeded {
-            relation: budget.relation,
-            rows: self.0.held[index].load(Ordering::Relaxed),
-            limit: budget.rows,
-        })
+    /// Tests every time `frontier` has passed and that was not tested
+    /// before, in order, and returns the rows held at the first one found
+    /// holding more than `budget`. `restarts` is the times'
+    /// [`Round::RESTARTS`].
+    ///
+    /// A time's rows are the changes at every time before or at it. Where
+    /// rounds restart, that is the changes at the same or an earlier round
+    /// of the same or an earlier epoch; elsewhere, every change of an
+    /// earlier epoch and the changes up to the round in its own.
+    fn settle(
+        &mut self,
+        frontier: &[(Epoch, Iteration)],
+        restarts: bool,
+        budget: u64,
+    ) -> Option<i64> {
+        while let Some((&epoch, rounds)) = self.open.first_key_value() {
+            let earliest = frontier.iter().map(|(epoch, _)| *epoch).min();
+            // Past the last round with a change, a time holds what that
+            // round does.
+            let last = self.closed.len().max(rounds.len());
+            let (through, closes) = match earliest {
+                Some(earliest) if earliest < epoch => return None,
+                Some(earliest) if earliest == epoch => {
+                    let pending = frontier
+                        .iter()
+                        .filter(|(at, _)| *at == epoch)
+                        .map(|(_, round)| *round as usize)
+                        .min()
+                        .unwrap_or(last);
+                    (last.min(pending), false)
+                }
+                Some(_) | None => (last, true),
+            };
+            while self.tested < through {
+                let closed = self.closed.get(self.tested).copied().unwrap_or(0);
+                let open = rounds.get(self.tested).copied().unwrap_or(0);
+                self.held += closed + open;
+                self.tested += 1;
+                if past(self.held, budget) {
+                    return Some(self.held);
+                }
+            }
+            if !closes {
+                return None;
+            }
+            let (_, rounds) = self.open.pop_first()?;
+            if restarts {
+                if self.closed.len() < rounds.len() {
+                    self.closed.resize(rounds.len(), 0);
+                }
+                for (closed, rows) in self.closed.iter_mut().zip(rounds) {
+                    *closed += rows;
+                }
+            } else {
+                let rows = self.closed.iter().sum::<i64>() + rounds.iter().sum::<i64>();
+                self.closed = vec![rows];
+            }
+            self.tested = 0;
+            self.held = 0;
+        }
+        None
     }
 }
 
@@ -308,9 +575,11 @@ impl Limits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LimitExceeded {
     /// The relation, as the program spells it.
-    pub relation: &'static str,
-    /// The rows it held when read, past `limit`: the loops are cut as
-    /// the workers see the count, not at the row that crossed it.
+    pub relation: String,
+    /// The rows it held when it was found past `limit`. For a relation
+    /// that can lose rows, the rows of the first round found holding too
+    /// many, the same on every run; for one that only gains rows, the rows
+    /// that had arrived when a worker noticed, which may differ.
     pub rows: i64,
     /// The rows its `.limitsize` holds it to.
     pub limit: u64,
@@ -320,7 +589,7 @@ impl fmt::Display for LimitExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "relation `{}` outgrew its limit of {} rows (`.limitsize`), with {} and growing",
+            "relation `{}` outgrew its limit of {} rows (`.limitsize`), holding {}",
             self.relation, self.limit, self.rows
         )
     }
@@ -580,11 +849,6 @@ mod tests {
 
     use super::*;
 
-    /// Rows of a relation's changes, at no particular time.
-    fn changes<R: Copy>(weights: &[R]) -> Vec<((), (), R)> {
-        weights.iter().map(|&weight| ((), (), weight)).collect()
-    }
-
     /// A presence adds one row whatever it is; a signed weight adds its
     /// count, so a retraction takes a row away.
     // Cases: weight, rows.
@@ -597,10 +861,12 @@ mod tests {
         assert_eq!(found, rows);
     }
 
+    // --- Rows that only arrive ---
+
     #[test]
     fn rows_within_the_budget_stop_nothing() {
         let limits = Limits::new(&[("Reach", 3)]);
-        limits.count(0, &changes(&[1_i32, 1, 1]));
+        limits.arrive(0, 3);
         assert!(!limits.is_exceeded());
         assert_eq!(limits.exceeded(), None);
     }
@@ -611,79 +877,32 @@ mod tests {
     fn a_row_past_the_budget_stops_the_commit() {
         let limits = Limits::new(&[("Reach", 3)]);
         let worker = limits.clone();
-        limits.count(0, &changes(&[Static, Static]));
-        worker.count(0, &changes(&[Static, Static]));
+        limits.arrive(0, 2);
+        worker.arrive(0, 2);
         assert!(limits.is_exceeded());
         assert_eq!(
             limits.exceeded(),
             Some(LimitExceeded {
-                relation: "Reach",
+                relation: "Reach".to_string(),
                 rows: 4,
                 limit: 3
             })
         );
     }
 
-    /// Retractions count against the rows, so a relation that shrank back
-    /// within its budget before growing again is held to the rows it has.
-    #[test]
-    fn retractions_take_rows_back() {
-        let limits = Limits::new(&[("Reach", 3)]);
-        limits.count(0, &changes(&[1_i32, 1, 1, -1, -1]));
-        limits.count(0, &changes(&[1_i32, 1]));
-        assert!(!limits.is_exceeded());
-    }
-
-    /// A relation at its budget that swaps one row for another stays
-    /// within it, though the insertion comes in an earlier batch than the
-    /// retraction: one activation delivers both, and they are added
-    /// together.
-    #[test]
-    fn a_replacement_split_over_two_batches_stays_within_the_budget() {
-        let limits = Limits::new(&[("Dist", 2)]);
-        let counted = limits.clone();
-        timely::execute_directly(move |worker| {
-            worker.dataflow::<u64, _, _>(|scope| {
-                let rows = source(scope, "Rows", |capability, _| {
-                    let mut capability = Some(capability);
-                    move |output| {
-                        if let Some(capability) = capability.take() {
-                            let mut session = output.session(&capability);
-                            session.give_container(&mut vec![
-                                (("a", 0), 0, 1_i32),
-                                (("b", 5), 0, 1),
-                                (("b", 1), 0, 1),
-                            ]);
-                            session.give_container(&mut vec![(("b", 5), 0, -1)]);
-                        }
-                    }
-                })
-                .as_collection();
-                let _ = counted.counted(0, rows);
-            });
-        });
-        assert!(!limits.is_exceeded());
-
-        // Counted a batch at a time, the same changes pass the budget.
-        let batches = Limits::new(&[("Dist", 2)]);
-        batches.count(0, &changes(&[1_i32, 1, 1]));
-        batches.count(0, &changes(&[-1_i32]));
-        assert!(batches.is_exceeded());
-    }
-
-    /// The first relation past its budget is the one reported, with the
-    /// rows it holds when read.
+    /// The first relation found past its budget is the one reported, with
+    /// the rows it held then, whatever arrives afterwards.
     #[test]
     fn the_first_relation_past_its_budget_is_reported() {
         let limits = Limits::new(&[("A", 1), ("B", 1)]);
-        limits.count(1, &changes(&[1_i32, 1]));
-        limits.count(0, &changes(&[1_i32, 1]));
-        limits.count(1, &changes(&[1_i32]));
+        limits.arrive(1, 2);
+        limits.arrive(0, 2);
+        limits.arrive(1, 1);
         assert_eq!(
             limits.exceeded(),
             Some(LimitExceeded {
-                relation: "B",
-                rows: 3,
+                relation: "B".to_string(),
+                rows: 2,
                 limit: 1
             })
         );
@@ -699,13 +918,254 @@ mod tests {
     #[test]
     fn a_stop_names_the_relation_its_rows_and_its_limit() {
         let exceeded = LimitExceeded {
-            relation: "Reach",
+            relation: "Reach".to_string(),
             rows: 12,
             limit: 10,
         };
         assert_eq!(
             exceeded.to_string(),
-            "relation `Reach` outgrew its limit of 10 rows (`.limitsize`), with 12 and growing"
+            "relation `Reach` outgrew its limit of 10 rows (`.limitsize`), holding 12"
+        );
+    }
+
+    /// Runs one dataflow that counts `updates` as relation 0 of `limits`,
+    /// by key when `by_key` says so and by row otherwise.
+    fn count_static(limits: &Limits, updates: Vec<((u8, u8), (), Static)>, by_key: bool) {
+        let limits = limits.clone();
+        timely::execute_directly(move |worker| {
+            worker.dataflow::<(), _, _>(|scope| {
+                let rows = source(scope, "Rows", |capability, _| {
+                    let mut pending = Some((capability, updates));
+                    move |output| {
+                        if let Some((capability, mut updates)) = pending.take() {
+                            output.session(&capability).give_container(&mut updates);
+                        }
+                    }
+                })
+                .as_collection();
+                let _ = if by_key {
+                    limits.counted_keys(0, rows, |(key, value)| (key, value))
+                } else {
+                    limits.counted(0, rows)
+                };
+            });
+        });
+    }
+
+    /// A relation that announces a better row for a key and keeps the
+    /// one before holds one row a key: counted by key it is within a
+    /// budget of its keys, where counted by row it is not.
+    #[test]
+    fn rows_counted_by_key_count_a_key_once() {
+        let announced = vec![
+            ((1, 9), (), Static),
+            ((2, 7), (), Static),
+            ((1, 5), (), Static),
+            ((1, 3), (), Static),
+        ];
+        let by_key = Limits::new(&[("Dist", 2)]);
+        count_static(&by_key, announced.clone(), true);
+        assert_eq!(by_key.exceeded(), None);
+
+        let by_row = Limits::new(&[("Dist", 2)]);
+        count_static(&by_row, announced, false);
+        assert_eq!(by_row.exceeded().map(|exceeded| exceeded.rows), Some(4));
+    }
+
+    /// A key past the budget stops the commit, counted by key too.
+    #[test]
+    fn a_key_past_the_budget_stops_the_commit() {
+        let limits = Limits::new(&[("Dist", 2)]);
+        let announced = vec![
+            ((1, 9), (), Static),
+            ((2, 7), (), Static),
+            ((3, 5), (), Static),
+        ];
+        count_static(&limits, announced, true);
+        assert_eq!(limits.exceeded().map(|exceeded| exceeded.rows), Some(3));
+    }
+
+    // --- Rows that can be retracted ---
+
+    /// The changes `(epoch, round, rows)` added to a fresh count.
+    fn settled(changes: &[(Epoch, Iteration, i64)]) -> Settled {
+        let mut settled = Settled::default();
+        for (epoch, round, rows) in changes {
+            settled.add(*epoch, *round, *rows);
+        }
+        settled
+    }
+
+    /// A round is tested only once the frontier has passed it: until
+    /// then a worker may still retract what another inserted.
+    #[test]
+    fn a_round_is_tested_once_the_frontier_has_passed_it() {
+        let mut count = settled(&[(1, 0, 2), (1, 1, 2)]);
+        assert_eq!(count.settle(&[(1, 1)], true, 3), None);
+        count.add(1, 1, -1);
+        assert_eq!(count.settle(&[(1, 2)], true, 3), None);
+        count.add(1, 2, 1);
+        assert_eq!(count.settle(&[(1, 3)], true, 3), Some(4));
+    }
+
+    /// A round's rows are the changes of every round up to it, so a
+    /// relation is stopped at the first round that holds too many, with
+    /// the rows of that round.
+    #[test]
+    fn the_first_round_past_the_budget_stops_the_commit() {
+        let mut count = settled(&[(1, 0, 2), (1, 1, 2), (1, 2, 5)]);
+        assert_eq!(count.settle(&[(1, 9)], true, 3), Some(4));
+    }
+
+    /// An epoch the frontier has left is tested to its last round.
+    // Cases: the frontier.
+    #[rstest]
+    #[case::a_later_epoch(&[(2, 0)])]
+    #[case::no_time_at_all(&[])]
+    fn an_epoch_the_frontier_has_left_is_tested_whole(#[case] frontier: &[(Epoch, Iteration)]) {
+        let mut count = settled(&[(1, 0, 2), (1, 4, 2)]);
+        assert_eq!(count.settle(frontier, true, 3), Some(4));
+    }
+
+    /// Nothing is tested while the frontier is at an earlier epoch than
+    /// the changes.
+    #[test]
+    fn an_epoch_the_frontier_has_not_reached_is_not_tested() {
+        let mut count = settled(&[(2, 0, 9)]);
+        assert_eq!(count.settle(&[(1, 5)], true, 3), None);
+        assert_eq!(count.settle(&[(2, 1)], true, 3), Some(9));
+    }
+
+    /// Where rounds restart, a later epoch's round holds the changes of
+    /// the same and earlier rounds of every epoch: a row retracted at a
+    /// late round and others inserted at an early one leave each round
+    /// within a budget the relation fills, though the insertions come
+    /// first.
+    #[test]
+    fn a_later_epoch_is_counted_round_by_round_where_rounds_restart() {
+        // Three rows at round 0, two more at round 1, one more at round 2.
+        let mut count = settled(&[(1, 0, 3), (1, 1, 2), (1, 2, 1)]);
+        assert_eq!(count.settle(&[(2, 0)], true, 6), None);
+        // The next epoch swaps rows: one in at round 0, one out at round 2.
+        count.add(2, 0, 1);
+        assert_eq!(count.settle(&[(2, 1)], true, 6), None);
+        count.add(2, 2, -1);
+        assert_eq!(count.settle(&[(3, 0)], true, 6), None);
+        // One more row at round 1 makes seven by round 1, though the
+        // relation ends the epoch with seven only from then on.
+        count.add(3, 1, 1);
+        assert_eq!(count.settle(&[(3, 2)], true, 6), Some(7));
+    }
+
+    /// Where rounds do not restart, a later epoch counts on from every
+    /// change of the epochs before it, whatever their rounds.
+    #[test]
+    fn a_later_epoch_counts_on_from_the_last_where_rounds_do_not_restart() {
+        let mut count = settled(&[(1, 0, 1), (1, 5, 2)]);
+        assert_eq!(count.settle(&[(2, 0)], false, 3), None);
+        count.add(2, 0, 1);
+        assert_eq!(count.settle(&[(2, 1)], false, 3), Some(4));
+    }
+
+    /// Epochs with changes settle in order, the earlier one whole before
+    /// any round of the later.
+    #[test]
+    fn epochs_settle_in_order() {
+        let mut count = settled(&[(1, 0, 3), (2, 0, -2), (2, 1, 3)]);
+        assert_eq!(count.settle(&[(2, 1)], true, 3), None);
+        assert_eq!(count.settle(&[(2, 2)], true, 3), Some(4));
+    }
+
+    /// Runs one dataflow over `workers` workers, each of which counts
+    /// `updates[its index]` as relation 0 of `limits`.
+    fn count_signed(
+        limits: &Limits,
+        workers: usize,
+        updates: Vec<Vec<(u8, crate::time::OnceLoop, i32)>>,
+    ) {
+        let limits = limits.clone();
+        timely::execute(timely::Config::process(workers), move |worker| {
+            let limits = limits.clone();
+            let updates = updates[worker.index()].clone();
+            worker.dataflow::<crate::time::OnceLoop, _, _>(|scope| {
+                let rows = source(scope, "Rows", |capability, info| {
+                    let activator = scope.activator_for(info.address);
+                    let mut pending = Some((capability, updates));
+                    move |output| {
+                        // One batch a step, so that changes at one time
+                        // reach the counter in several activations.
+                        let Some((capability, updates)) = &mut pending else {
+                            return;
+                        };
+                        if updates.is_empty() {
+                            pending = None;
+                            return;
+                        }
+                        let mut batch = vec![updates.remove(0)];
+                        output.session(capability).give_container(&mut batch);
+                        activator.activate();
+                    }
+                })
+                .as_collection();
+                let _ = limits.counted(0, rows);
+            });
+        })
+        .expect("the workers run")
+        .join()
+        .into_iter()
+        .for_each(|worker| worker.expect("a worker ends without a panic"));
+    }
+
+    /// A relation at its budget that swaps rows stays within it, whatever
+    /// order the insertions and retractions reach the counter in, and
+    /// whichever worker each reaches: a time is tested only once every
+    /// change at it has been counted.
+    // Cases: workers, each worker's changes in arrival order.
+    #[rstest]
+    #[case::insertion_first(1, vec![vec![(1, 0, 1), (2, 0, 1), (3, 0, 1), (1, 0, -1)]])]
+    #[case::across_rounds(1, vec![vec![(1, 0, 1), (2, 0, 1), (3, 1, 1), (1, 1, -1)]])]
+    #[case::across_workers(2, vec![vec![(1, 0, 1), (2, 0, 1), (3, 0, 1)], vec![(1, 0, -1)]])]
+    fn a_swap_stays_within_the_budget_however_it_arrives(
+        #[case] workers: usize,
+        #[case] updates: Vec<Vec<(u8, u32, i32)>>,
+    ) {
+        use timely::order::Product;
+
+        let limits = Limits::new(&[("Dist", 2)]);
+        let updates = updates
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .into_iter()
+                    .map(|(row, round, diff)| (row, Product::new((), round), diff))
+                    .collect()
+            })
+            .collect();
+        count_signed(&limits, workers, updates);
+        assert_eq!(limits.exceeded(), None);
+    }
+
+    /// A round that ends holding more than the budget stops the commit,
+    /// with that round's rows, though a later round takes rows back.
+    #[test]
+    fn a_round_holding_too_many_rows_stops_the_commit() {
+        use timely::order::Product;
+
+        let limits = Limits::new(&[("Dist", 2)]);
+        let updates = vec![vec![
+            (1, Product::new((), 0), 1),
+            (2, Product::new((), 0), 1),
+            (3, Product::new((), 0), 1),
+            (1, Product::new((), 1), -1),
+        ]];
+        count_signed(&limits, 1, updates);
+        assert_eq!(
+            limits.exceeded(),
+            Some(LimitExceeded {
+                relation: "Dist".to_string(),
+                rows: 3,
+                limit: 2
+            })
         );
     }
 
@@ -794,7 +1254,7 @@ mod tests {
         assert_eq!(fed_through_cut(&limits, before.clone()), before);
         assert_eq!(limits.cut_loops(), Vec::<usize>::new());
 
-        limits.count(0, &changes(&[1_i32, 1]));
+        limits.arrive(0, 2);
         let after = vec![
             (3, Product::new((), 2), 1),
             (4, Product::new((), 3), 1),
@@ -899,7 +1359,7 @@ mod tests {
     #[test]
     fn a_refusal_names_the_relation_that_stopped_the_engine() {
         let exceeded = LimitExceeded {
-            relation: "Reach",
+            relation: "Reach".to_string(),
             rows: 12,
             limit: 10,
         };

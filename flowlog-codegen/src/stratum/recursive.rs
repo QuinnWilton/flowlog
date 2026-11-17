@@ -275,7 +275,7 @@ impl Codegen {
                 "`{name}` binds at a weight the stratifier does not give it",
             );
             debug_assert_eq!(found, mutability, "`{name}` binds off the loop's weight");
-            let rows = self.gen_limit_count(*idb_fp, index, rows, &next, plan_graph);
+            let rows = self.gen_limit_count(*idb_fp, index, rows, found, &next, plan_graph)?;
             stmts.push(quote! { let #next = #rows; });
             recursion.bindings.insert(*idb_fp, next);
         }

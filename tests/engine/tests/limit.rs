@@ -7,6 +7,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use flowlog_engine_tests::limit_count;
+use flowlog_engine_tests::limit_dist_mutable;
+use flowlog_engine_tests::limit_dist_static;
+use flowlog_engine_tests::limit_swap;
+use flowlog_runtime::limit::LimitExceeded;
 use flowlog_runtime::limit::Refused;
 use flowlog_runtime::limit::Standing;
 use flowlog_runtime::limit::Stop;
@@ -65,15 +69,24 @@ fn rows<R: Ord + Clone>(changes: &[(R, i32)]) -> Vec<R> {
     rows
 }
 
-/// A stop names the relation past its budget, the rows it held, and the
-/// budget.
+/// A stop names the relation past its budget, the rows it held at the
+/// first round to hold too many, and the budget: the same on every run,
+/// whatever the workers.
 #[test]
 fn a_stop_reports_the_relation_its_rows_and_its_budget() {
     for workers in [1, 4] {
         let stop = within_patience(move || stopped(workers).1);
-        assert_eq!(stop.exceeded.relation, "Count", "{workers} workers");
-        assert_eq!(stop.exceeded.limit, 50);
-        assert!(stop.exceeded.rows > 50, "{:?}", stop.exceeded);
+        assert_eq!(
+            stop.exceeded,
+            LimitExceeded {
+                relation: "Count".to_string(),
+                // The count gains a row a round, and is stopped at the
+                // first round to hold more than fifty.
+                rows: 51,
+                limit: 50,
+            },
+            "{workers} workers"
+        );
     }
 }
 
@@ -263,4 +276,150 @@ fn a_commit_within_every_budget_returns_its_results() {
     assert_eq!(rows(&results.0.absent), vec![(3,)]);
     assert_eq!(rows(&results.1.absent), vec![(4,)]);
     assert_eq!(results.0.total, vec![((0,), 1)]);
+}
+
+// =============================================================================
+// What a budget is tested against
+// =============================================================================
+
+/// A relation that fills its budget and then swaps rows stays within it:
+/// the new rows are derived in the loop's first rounds and the old ones
+/// retracted in its last, and no round holds more than six.
+#[test]
+fn a_relation_that_swaps_rows_at_its_budget_is_not_stopped() {
+    for workers in [1, 4] {
+        let (first, second) = within_patience(move || {
+            let mut engine = limit_swap::IncrementalEngine::new(workers);
+            engine.insert_edge(vec![(1, 2), (2, 3), (3, 4)]);
+            let first = engine.try_commit().expect("six rows are within the budget");
+            engine.remove_edge(vec![(3, 4)]);
+            engine.insert_edge(vec![(5, 6), (6, 7)]);
+            let second = engine.try_commit().expect("six rows still");
+            (first, second)
+        });
+        assert_eq!(
+            rows(&first.reach),
+            vec![(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)],
+            "{workers} workers"
+        );
+        let mut swapped = second.reach;
+        swapped.sort();
+        assert_eq!(
+            swapped,
+            vec![
+                ((1, 4), -1),
+                ((2, 4), -1),
+                ((3, 4), -1),
+                ((5, 6), 1),
+                ((5, 7), 1),
+                ((6, 7), 1),
+            ],
+            "{workers} workers"
+        );
+    }
+}
+
+/// A commit after the first is stopped at the first round of its own
+/// that holds too many rows, counted as if the loop had run on the new
+/// edges from nothing: five edges, then eight rows a step on.
+#[test]
+fn a_later_commit_is_stopped_at_its_first_round_past_the_budget() {
+    for workers in [1, 4] {
+        let refused = within_patience(move || {
+            let mut engine = limit_swap::IncrementalEngine::new(workers);
+            engine.insert_edge(vec![(1, 2), (2, 3), (5, 6), (6, 7)]);
+            engine.try_commit().expect("six rows are within the budget");
+            engine.insert_edge(vec![(7, 8)]);
+            engine.try_commit().expect_err("a seventh row is past it")
+        });
+        assert_eq!(
+            refused.exceeded(),
+            &LimitExceeded {
+                relation: "Reach".to_string(),
+                rows: 8,
+                limit: 6,
+            },
+            "{workers} workers"
+        );
+    }
+}
+
+/// The edges of a graph whose node 2 is first found at distance 10 and
+/// then at distance 2, through node 3.
+const DETOUR: [(i32, i32, i32); 3] = [(1, 2, 10), (1, 3, 1), (3, 2, 1)];
+
+/// A lattice relation is held to the rows it ends with, one a key, in a
+/// static loop too, where every distance found on the way is announced
+/// and kept until the loop is left.
+#[test]
+fn a_static_lattice_relation_is_counted_by_key() {
+    for workers in [1, 4] {
+        let results = within_patience(move || {
+            let mut engine = limit_dist_static::IncrementalEngine::new(workers);
+            engine.insert_edge(DETOUR.to_vec());
+            engine
+                .try_commit()
+                .expect("three nodes are within the budget")
+        });
+        assert_eq!(
+            rows(&results.dist),
+            vec![(1, 0), (2, 2), (3, 1)],
+            "{workers} workers"
+        );
+    }
+}
+
+/// A fourth node is past a static lattice relation's budget of three.
+#[test]
+fn a_static_lattice_relation_is_stopped_by_a_key_too_many() {
+    let refused = within_patience(|| {
+        let mut engine = limit_dist_static::IncrementalEngine::new(1);
+        let mut edges = DETOUR.to_vec();
+        edges.push((2, 4, 1));
+        engine.insert_edge(edges);
+        engine
+            .try_commit()
+            .expect_err("four nodes are past the budget")
+    });
+    assert_eq!(
+        refused.exceeded(),
+        &LimitExceeded {
+            relation: "Dist".to_string(),
+            rows: 4,
+            limit: 3,
+        }
+    );
+}
+
+/// In a mutable loop a shorter distance replaces the longer one, and the
+/// relation is within a budget of its nodes however its distances
+/// improve; a fourth node, in a later commit, is past it.
+#[test]
+fn a_mutable_lattice_relation_is_counted_by_the_rows_it_holds() {
+    for workers in [1, 4] {
+        let (results, refused) = within_patience(move || {
+            let mut engine = limit_dist_mutable::IncrementalEngine::new(workers);
+            engine.insert_edge(DETOUR.to_vec());
+            let results = engine
+                .try_commit()
+                .expect("three nodes are within the budget");
+            engine.insert_edge(vec![(2, 4, 1)]);
+            let refused = engine.try_commit().expect_err("four nodes are past it");
+            (results, refused)
+        });
+        assert_eq!(
+            rows(&results.dist),
+            vec![(1, 0), (2, 2), (3, 1)],
+            "{workers} workers"
+        );
+        assert_eq!(
+            refused.exceeded(),
+            &LimitExceeded {
+                relation: "Dist".to_string(),
+                rows: 4,
+                limit: 3,
+            },
+            "{workers} workers"
+        );
+    }
 }
