@@ -32,3 +32,7 @@ program!(
     /// nodes.
     limit_dist_mutable
 );
+program!(
+    /// A relation outside any loop, held to three rows.
+    limit_pairs
+);

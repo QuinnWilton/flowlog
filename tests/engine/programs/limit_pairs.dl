@@ -1,0 +1,10 @@
+// A relation outside any loop, held to three rows: it is counted once,
+// when the commit that changes it ends.
+
+.decl Edge(x: int32, y: int32) mutable
+.input Edge
+
+.decl Pair(x: int32, y: int32)
+.output Pair
+.limitsize Pair(n=3)
+Pair(x, y) :- Edge(x, _), Edge(_, y).

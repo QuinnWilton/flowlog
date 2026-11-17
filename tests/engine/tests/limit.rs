@@ -9,6 +9,7 @@ use std::time::Instant;
 use flowlog_engine_tests::limit_count;
 use flowlog_engine_tests::limit_dist_mutable;
 use flowlog_engine_tests::limit_dist_static;
+use flowlog_engine_tests::limit_pairs;
 use flowlog_engine_tests::limit_swap;
 use flowlog_runtime::limit::LimitExceeded;
 use flowlog_runtime::limit::Refused;
@@ -341,6 +342,63 @@ fn a_later_commit_is_stopped_at_its_first_round_past_the_budget() {
             },
             "{workers} workers"
         );
+    }
+}
+
+/// A loop's last round is tested before the commit that ran it returns:
+/// the closure reaches seven rows only in the round that ends it.
+#[test]
+fn a_loops_last_round_is_tested_within_its_commit() {
+    for workers in [1, 4] {
+        let refused = within_patience(move || {
+            let mut engine = limit_swap::IncrementalEngine::new(workers);
+            engine.insert_edge(vec![(1, 2), (2, 3), (3, 4), (9, 10)]);
+            engine
+                .try_commit()
+                .expect_err("seven rows are past the budget")
+        });
+        assert_eq!(
+            refused.exceeded(),
+            &LimitExceeded {
+                relation: "Reach".to_string(),
+                rows: 7,
+                limit: 6,
+            },
+            "{workers} workers"
+        );
+    }
+}
+
+/// A relation outside any loop is counted when its commit ends, and is
+/// stopped by that commit, not by the next: within its budget in the
+/// first, past it in the second, with every row it holds published.
+#[test]
+fn a_relation_outside_any_loop_is_tested_as_its_commit_ends() {
+    for workers in [1, 4] {
+        let (first, second) = within_patience(move || {
+            let mut engine = limit_pairs::IncrementalEngine::new(workers);
+            engine.insert_edge(vec![(1, 2)]);
+            let first = engine.try_commit().expect("one row is within the budget");
+            engine.insert_edge(vec![(3, 4)]);
+            let second = engine.try_commit().expect_err("four rows are past it");
+            (first, second)
+        });
+        assert_eq!(rows(&first.pair), vec![(1, 2)], "{workers} workers");
+        let Refused::Stopped(stop) = second else {
+            panic!("{workers} workers: the commit itself is stopped: {second:?}");
+        };
+        assert_eq!(
+            stop.exceeded,
+            LimitExceeded {
+                relation: "Pair".to_string(),
+                rows: 4,
+                limit: 3,
+            },
+            "{workers} workers"
+        );
+        // No loop was cut, so the relation is whole, budget or not.
+        assert_eq!(stop.standing, vec![("Pair", Standing::Whole)]);
+        assert_eq!(rows(&stop.results.pair), vec![(1, 4), (3, 2), (3, 4)]);
     }
 }
 
