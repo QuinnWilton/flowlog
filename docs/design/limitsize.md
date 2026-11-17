@@ -7,8 +7,11 @@ the batch engine have no way to report a stop, and derive the relation whole.
 This note is the contract of a stop: what the engine does when a relation
 outgrows its budget, what it hands the host, and what the host may and may
 not conclude from it. The code is `flowlog_runtime::limit` (counting, the
-cut, standings), `flowlog_codegen`'s `limit` (where a program is counted and
-cut) and `flowlog_build`'s incremental engine (`try_commit`).
+cut, standings), `flowlog_planner`'s `derivations` (what each relation's
+rules read), `flowlog_codegen`'s `limit` (where a program is counted and
+cut) and `flowlog_build`'s incremental engine (`try_commit`). An engine
+that evaluates a plan itself, without generated code, builds on the first
+two alone.
 
 ## The contract in short
 
@@ -188,6 +191,18 @@ applied to a state that is the answer to no input. So the engine refuses
 every later commit, and the host starts another engine to go on.
 
 `commit` (as opposed to `try_commit`) cannot report a stop and panics.
+
+## Which relations a budget counts
+
+A relation some rule derives. A budget on a relation that holds only what
+it is given, an input's rows or the facts the program writes, is legal and
+counts nothing: a budget bounds derivation, and the rows a host hands in
+are the host's to count. The compiler warns of such a directive. A relation
+that is both read from an input and derived is counted whole, its input
+rows with the rest.
+
+Two `.limitsize` directives for one relation are refused, whether they
+agree or not, at the top level or inside a component.
 
 ## What a budget is tested against
 

@@ -4,6 +4,7 @@ mod canonical;
 mod collection;
 mod compare;
 mod constraint;
+mod derivation;
 mod error;
 mod program_planner;
 mod rule_planner;
@@ -19,6 +20,8 @@ pub(crate) use canonical::CanonicalForm;
 pub use collection::Collection;
 pub use compare::ComparisonExprArgument;
 pub use constraint::Constraints;
+pub use derivation::Derivation;
+pub use derivation::derivations;
 // Intra-crate shortcuts.
 pub(crate) use error::PlanError;
 pub use program_planner::ProgramPlanner;

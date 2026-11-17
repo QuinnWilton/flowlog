@@ -18,14 +18,13 @@
 //! relation cut short need not end either, and a stop is the end of the
 //! engine's work, so no loop has reason to go on.
 
-use std::collections::BTreeSet;
-
 use flowlog_common::collections::HashMap;
 use flowlog_parser::Mutability;
-use flowlog_parser::Predicate;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
+use flowlog_planner::planner::Derivation;
 use flowlog_planner::planner::StratumPlanner;
+use flowlog_planner::planner::derivations;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
@@ -149,88 +148,34 @@ impl Codegen {
 
     /// Returns the table an engine decides each relation's standing from
     /// after a stop, a `&[flowlog_runtime::limit::Derived]` with one entry
-    /// per relation in `Program::relations` order, inputs among them, which
-    /// no loop derives; or `None` when nothing is counted, and so nothing
-    /// ever stops.
-    ///
-    /// A relation's loops are the recursive `strata` that bind it, by
-    /// position: the index its feedback is cut under.
+    /// per relation in `Program::relations` order
+    /// (`flowlog_planner::planner::derivations`); or `None` when nothing
+    /// is counted, and so nothing ever stops.
     pub(crate) fn gen_derived(&self, strata: &[StratumPlanner]) -> Option<TokenStream> {
         if self.limits.is_empty() {
             return None;
         }
-        let relations = self.program.relations();
-        let positions: HashMap<&str, usize> = relations
-            .iter()
-            .enumerate()
-            .map(|(position, rel)| (rel.name(), position))
-            .collect();
-        let entries = relations.iter().map(|rel| {
-            let fp = rel.fingerprint();
-            // A recursive stratum that nothing leaves has no loop.
-            let loops = strata.iter().enumerate().filter_map(|(index, stratum)| {
-                let binds = stratum.is_recursive()
-                    && !stratum.recursion_leave_collections().is_empty()
-                    && stratum.relation_bindings().contains_key(&fp);
-                binds.then_some(index)
+        let entries = derivations(&self.program, strata)
+            .into_iter()
+            .map(|derivation| {
+                let Derivation {
+                    name,
+                    lattice,
+                    loops,
+                    reads,
+                    needs,
+                } = derivation;
+                quote! {
+                    ::flowlog_runtime::limit::Derived {
+                        name: #name,
+                        lattice: #lattice,
+                        loops: &[#(#loops),*],
+                        reads: &[#(#reads),*],
+                        needs: &[#(#needs),*],
+                    }
+                }
             });
-            // Ordered, so that the table is the same on every build.
-            let mut reads = BTreeSet::new();
-            let mut needs = BTreeSet::new();
-            for rule in self.program.rules() {
-                if rule.head().name() == rel.name() {
-                    body_reads(rule.rhs(), false, &positions, &mut reads, &mut needs);
-                }
-            }
-            let name = rel.raw_name();
-            let lattice = rel.lattice().is_some();
-            let (reads, needs) = (reads.iter(), needs.iter());
-            quote! {
-                ::flowlog_runtime::limit::Derived {
-                    name: #name,
-                    lattice: #lattice,
-                    loops: &[#(#loops),*],
-                    reads: &[#(#reads),*],
-                    needs: &[#(#needs),*],
-                }
-            }
-        });
         Some(quote! { &[#(#entries),*] })
-    }
-}
-
-/// Adds the relations `body` reads, by their position in `positions`, to
-/// `reads`, or to `needs` for a relation the body must read whole: one it
-/// negates, and, under `whole`, every one, as the body of an aggregate
-/// does.
-///
-/// # Panics
-///
-/// Panics at an atom of a relation with no position: the parser declares
-/// every relation a rule reads.
-fn body_reads(
-    body: &[Predicate],
-    whole: bool,
-    positions: &HashMap<&str, usize>,
-    reads: &mut BTreeSet<usize>,
-    needs: &mut BTreeSet<usize>,
-) {
-    for predicate in body {
-        let (atom, whole) = match predicate {
-            Predicate::PositiveAtom(atom) => (atom, whole),
-            Predicate::NegativeAtom(atom) => (atom, true),
-            Predicate::Compare(_) => continue,
-            Predicate::Aggregate(aggregate) => {
-                body_reads(aggregate.body(), true, positions, reads, needs);
-                continue;
-            }
-        };
-        let position = positions[atom.name()];
-        if whole {
-            needs.insert(position);
-        } else {
-            reads.insert(position);
-        }
     }
 }
 
@@ -462,30 +407,18 @@ mod tests {
         );
     }
 
-    /// A relation's entry names its loop, the relations its rules read
-    /// rows of, and apart from them the ones they negate or aggregate,
-    /// whether or not anything outputs it: `Reach` and `Far` are not
-    /// outputs, and `Leaf`'s standing depends on both.
+    /// The table spells each relation's derivation, inputs included, in
+    /// the program's order.
     #[test]
-    fn a_derived_relation_names_its_loops_and_what_its_rules_read() {
+    fn the_table_spells_each_relations_derivation() {
         const SOURCE: &str = ".decl Edge(x: int32, y: int32) mutable\n.input Edge\n\
-            .decl Reach(x: int32, y: int32)\n.limitsize Reach(n=10)\n\
-            Reach(x, y) :- Edge(x, y).\nReach(x, z) :- Reach(x, y), Edge(y, z).\n\
-            .decl Far(x: int32, d: max<int32>)\nFar(x, y) :- Reach(x, y).\n\
-            .decl Leaf(x: int32)\n.output Leaf\n\
-            Leaf(y) :- Reach(_, y), !Reach(y, _), Far(y, _).\n\
-            .decl Fan(x: int32, n: int32)\n.output Fan\n\
-            Fan(x, n) :- Leaf(x), n = count : { Reach(x, _) }.\n";
+            .decl Far(x: int32, d: max<int32>)\n.output Far\n.limitsize Far(n=10)\n\
+            Far(x, y) :- Edge(x, y), !Edge(y, x).\n";
         let (codegen, planner) = seeded(SOURCE, true);
-        let strata = planner.strata();
-        let reach = fingerprint(&codegen, "Reach");
-        let looped = strata
-            .iter()
-            .position(|stratum| {
-                stratum.is_recursive() && stratum.relation_bindings().contains_key(&reach)
-            })
-            .expect("Reach has a loop");
-        let table = codegen.gen_derived(strata).expect("counted").to_string();
+        let table = codegen
+            .gen_derived(planner.strata())
+            .expect("counted")
+            .to_string();
         let expected = quote! {
             &[
                 ::flowlog_runtime::limit::Derived {
@@ -496,32 +429,11 @@ mod tests {
                     needs: &[],
                 },
                 ::flowlog_runtime::limit::Derived {
-                    name: "Reach",
-                    lattice: false,
-                    loops: &[#looped],
-                    reads: &[0usize, 1usize],
-                    needs: &[],
-                },
-                ::flowlog_runtime::limit::Derived {
                     name: "Far",
                     lattice: true,
                     loops: &[],
-                    reads: &[1usize],
-                    needs: &[],
-                },
-                ::flowlog_runtime::limit::Derived {
-                    name: "Leaf",
-                    lattice: false,
-                    loops: &[],
-                    reads: &[1usize, 2usize],
-                    needs: &[1usize],
-                },
-                ::flowlog_runtime::limit::Derived {
-                    name: "Fan",
-                    lattice: false,
-                    loops: &[],
-                    reads: &[3usize],
-                    needs: &[1usize],
+                    reads: &[0usize],
+                    needs: &[0usize],
                 }
             ]
         };

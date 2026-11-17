@@ -686,20 +686,20 @@ impl fmt::Display for Standing {
 /// and the relations its rules read. An input is one no loop derives and
 /// with nothing to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Derived {
+pub struct Derived<'a> {
     /// The relation, as the program spells it.
-    pub name: &'static str,
+    pub name: &'a str,
     /// Whether the relation keeps one best value per key (`min`/`max`).
     pub lattice: bool,
     /// The loops that derive the relation, by the index each cuts under
     /// ([`Limits::cut`]).
-    pub loops: &'static [usize],
+    pub loops: &'a [usize],
     /// The relations its rules read rows of, by position in the table
     /// that holds this one.
-    pub reads: &'static [usize],
+    pub reads: &'a [usize],
     /// The relations its rules negate or aggregate, which they must read
     /// whole, by position in the same table.
-    pub needs: &'static [usize],
+    pub needs: &'a [usize],
 }
 
 /// Returns the standing of each relation of `relations`, in order, after a
@@ -709,7 +709,7 @@ pub struct Derived {
 ///
 /// Panics if a relation reads or needs a position outside `relations`.
 #[must_use]
-pub fn standings(relations: &[Derived], cut: &[usize]) -> Vec<Standing> {
+pub fn standings(relations: &[Derived<'_>], cut: &[usize]) -> Vec<Standing> {
     // Each pass can only mark more relations, so both loops end.
     let mut short: Vec<bool> = relations
         .iter()
@@ -1277,7 +1277,7 @@ mod tests {
         looped: bool,
         reads: &'static [usize],
         needs: &'static [usize],
-    ) -> Derived {
+    ) -> Derived<'static> {
         Derived {
             name,
             lattice,
@@ -1317,7 +1317,7 @@ mod tests {
     #[case::rows_of_a_bound(derived("R", false, false, &[1], &[]), Standing::Withheld)]
     #[case::lattice_aggregating(derived("R", true, false, &[0], &[1]), Standing::Withheld)]
     fn a_relations_standing_follows_from_what_its_rules_read(
-        #[case] relation: Derived,
+        #[case] relation: Derived<'static>,
         #[case] standing: Standing,
     ) {
         let relations = [
