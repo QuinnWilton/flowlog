@@ -194,6 +194,31 @@ mod tests {
         );
     }
 
+    /// A component's body is refused a second `.limitsize` of one
+    /// relation as the top level is, and so is a relation limited both
+    /// inside its component and, by its instance's name, outside.
+    // Cases: the component's own directives, the top level's.
+    #[rstest]
+    #[case::twice_inside("  .limitsize R(n=7)\n  .limitsize R(n=8)\n", "")]
+    #[case::the_same_budget_twice("  .limitsize R(n=7)\n  .limitsize R(n=7)\n", "")]
+    #[case::inside_and_outside("  .limitsize R(n=7)\n", ".limitsize c.R(n=8)\n")]
+    fn a_second_limitsize_of_a_components_relation_is_refused(
+        #[case] inside: &str,
+        #[case] outside: &str,
+    ) {
+        let source = format!(
+            ".comp C {{\n  .decl R(x: number)\n  .output R\n{inside}  R(1).\n}}\n\
+             .init c = C\n{outside}"
+        );
+        assert_err!(
+            collect_program(&source, FileId::new(0)),
+            ParseError::DuplicateDirective {
+                kind: crate::error::DirectiveKind::LimitSize,
+                ..
+            }
+        );
+    }
+
     #[test]
     fn a_limitsize_inside_a_component_names_the_instance_relation() {
         let program = collect_program(

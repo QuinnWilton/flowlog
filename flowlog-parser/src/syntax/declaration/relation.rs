@@ -14,6 +14,7 @@ use super::OutputSink;
 use super::split_attribute_decl;
 use crate::Node;
 use crate::Rule;
+use crate::error::DirectiveKind;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 use crate::types::DataType;
@@ -99,6 +100,9 @@ pub struct Relation {
     printsize: bool,
     /// The most rows the relation may hold (`.limitsize`).
     limitsize: Option<u64>,
+    /// The `.limitsize` directive that holds it to them.
+    #[educe(PartialEq(ignore))]
+    limitsize_span: Option<Span>,
 
     /// The mutability the `.decl` names, or `None` when it names none.
     mutability: Option<Mutability>,
@@ -188,6 +192,7 @@ impl Relation {
             output: None,
             printsize: false,
             limitsize: None,
+            limitsize_span: None,
             mutability,
             span,
         })
@@ -223,6 +228,7 @@ impl Relation {
             output: None,
             printsize: false,
             limitsize: None,
+            limitsize_span: None,
             mutability,
             span,
         }
@@ -447,9 +453,26 @@ impl Relation {
         self.printsize = printsize;
     }
 
-    /// Set the most rows the relation may hold.
-    pub(crate) fn set_limitsize(&mut self, rows: Option<u64>) {
-        self.limitsize = rows;
+    /// Holds the relation to `rows`, as the `.limitsize` directive at
+    /// `span` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::DuplicateDirective`] if a directive already
+    /// holds the relation to a number of rows, the same or another: which
+    /// of two budgets is meant is not the parser's to choose.
+    pub(crate) fn set_limitsize(&mut self, rows: u64, span: Span) -> Result<(), ParseError> {
+        if let Some(prior) = self.limitsize_span {
+            return Err(ParseError::DuplicateDirective {
+                span,
+                prior,
+                kind: DirectiveKind::LimitSize,
+                name: self.raw_name.clone(),
+            });
+        }
+        self.limitsize = Some(rows);
+        self.limitsize_span = Some(span);
+        Ok(())
     }
 
     /// Number of attributes.

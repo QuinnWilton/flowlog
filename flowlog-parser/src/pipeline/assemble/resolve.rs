@@ -155,7 +155,7 @@ pub(super) fn apply_directives(
     }
     for d in limitsize_directives {
         match relations.iter_mut().find(|r| r.name() == d.relation_name()) {
-            Some(rel) => rel.set_limitsize(Some(d.rows())),
+            Some(rel) => rel.set_limitsize(d.rows(), d.span())?,
             None => {
                 return Err(ParseError::UndeclaredInDirective {
                     span: d.span(),

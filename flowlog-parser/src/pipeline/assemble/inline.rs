@@ -323,7 +323,7 @@ impl Assembler {
                         .iter_mut()
                         .find(|r| r.name() == lc)
                     {
-                        Some(rel) => rel.set_limitsize(Some(rows)),
+                        Some(rel) => rel.set_limitsize(rows, span)?,
                         None => self
                             .limitsize_directives
                             .push(LimitSizeDirective::new(lc, rows, span)),
