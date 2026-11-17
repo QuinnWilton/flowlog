@@ -31,6 +31,7 @@ use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::TokenStream;
 use quote::quote;
+use tracing::warn;
 
 use crate::Codegen;
 use crate::CodegenError;
@@ -58,11 +59,17 @@ pub(crate) struct Count {
 impl Codegen {
     /// Records where each limited relation is counted: at its binding in
     /// the last of `strata` to bind it. A relation no stratum binds holds
-    /// only its input, which no budget counts. Records nothing when the
-    /// engine does not honour budgets.
+    /// only the rows it is given, an input's or its facts', which no
+    /// budget counts: a budget bounds what rules derive, and the rows a
+    /// host hands in are the host's to count. Such a budget is legal, as
+    /// a program may be written before its rules are, and is warned of.
+    ///
+    /// Records nothing when the engine does not honour budgets, or runs
+    /// once: only an incremental engine has a `limits` to count into and a
+    /// commit to report a stop from, whatever `Config::limitsize` says.
     pub(crate) fn seed_limits(&mut self, strata: &[StratumPlanner]) {
         self.limits = HashMap::default();
-        if !self.config.limitsize_enabled() {
+        if !self.config.limitsize_enabled() || !self.program.is_incremental() {
             return;
         }
         for (index, relation) in limited_relations(&self.program).iter().enumerate() {
@@ -70,8 +77,15 @@ impl Codegen {
             let last = strata
                 .iter()
                 .rposition(|stratum| stratum.relation_bindings().contains_key(&fp));
-            if let Some(stratum) = last {
-                self.limits.insert(fp, Count { index, stratum });
+            match last {
+                Some(stratum) => {
+                    self.limits.insert(fp, Count { index, stratum });
+                }
+                None => warn!(
+                    "`.limitsize` holds `{}` to no rows: no rule derives the relation, \
+                     and a budget counts derived rows only",
+                    relation.raw_name()
+                ),
             }
         }
     }
@@ -346,6 +360,12 @@ mod tests {
         ".decl Edge(x: int32) mutable\n.input Edge\n.decl R(x: int32)\n.output R\nR(x) :- Edge(x).\n",
         true
     )]
+    // An engine that runs once binds no `limits`, whatever its config.
+    #[case::runs_once(
+        ".decl Edge(x: int32)\n.input Edge\n.decl R(x: int32)\n.output R\n.limitsize R(n=1)\n\
+         R(x) :- Edge(x).\n",
+        true
+    )]
     fn nothing_is_counted_without_an_honoured_budget(
         #[case] source: &str,
         #[case] limitsize: bool,
@@ -372,6 +392,23 @@ mod tests {
             .gen_limit_cut(0, 0, &Ident::new("next_r", Span::call_site()), &mut None)
             .to_string();
         assert_eq!(cut, quote! { next_r.clone() }.to_string());
+    }
+
+    /// A budget on a relation no rule derives counts nothing, and the
+    /// compiler says so; one on a derived relation is not mentioned.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_budget_on_a_relation_no_rule_derives_is_warned_of() {
+        const SOURCE: &str = ".decl Edge(x: int32) mutable\n.input Edge\n.limitsize Edge(n=1)\n\
+            .decl R(x: int32)\n.output R\n.limitsize R(n=1)\nR(x) :- Edge(x).\n";
+        let (codegen, _) = seeded(SOURCE, true);
+        let counted: Vec<usize> = codegen.limits.values().map(|count| count.index).collect();
+        // `R` keeps its position among the limited relations.
+        assert_eq!(counted, [1]);
+        assert!(logs_contain(
+            "`.limitsize` holds `Edge` to no rows: no rule derives the relation"
+        ));
+        assert!(!logs_contain("holds `R`"));
     }
 
     /// A lattice relation is counted by key at a static weight, where its
