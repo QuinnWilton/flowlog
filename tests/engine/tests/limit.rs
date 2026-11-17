@@ -4,6 +4,7 @@
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use flowlog_engine_tests::limit_count;
 use flowlog_runtime::limit::Refused;
@@ -181,6 +182,42 @@ fn a_commit_after_a_stop_is_refused() {
             other => panic!("a commit after a stop is refused: {other:?}"),
         }
     }
+}
+
+/// A stopped engine has ended its epoch, so dropping it, which asks the
+/// workers to quit and joins them, has nothing to wait for: the count it
+/// was stopped in has no last row to run to.
+#[test]
+fn dropping_a_stopped_engine_returns_at_once() {
+    for workers in [1, 4] {
+        let took = within_patience(move || {
+            let (engine, _) = stopped(workers);
+            let dropped = Instant::now();
+            drop(engine);
+            dropped.elapsed()
+        });
+        assert!(
+            took < Duration::from_secs(10),
+            "{workers} workers: the drop took {took:?}"
+        );
+    }
+}
+
+/// Nor has it after commits it refused, which staged rows it never
+/// applied.
+#[test]
+fn dropping_an_engine_after_a_refused_commit_returns_at_once() {
+    let took = within_patience(|| {
+        let (mut engine, _) = stopped(2);
+        engine.insert_seed(vec![(7,)]);
+        let refused = engine.try_commit();
+        assert!(matches!(refused, Err(Refused::AfterStop(_))), "{refused:?}");
+        engine.insert_seed(vec![(8,)]);
+        let dropped = Instant::now();
+        drop(engine);
+        dropped.elapsed()
+    });
+    assert!(took < Duration::from_secs(10), "the drop took {took:?}");
 }
 
 /// `commit` has no way to report a stop, and panics with it.
