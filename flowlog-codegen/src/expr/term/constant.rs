@@ -36,12 +36,15 @@ pub(crate) fn const_to_token(
         DataType::UInt16 => Literal::u16_suffixed(parse(constant)?).into_token_stream(),
         DataType::UInt32 => Literal::u32_suffixed(parse(constant)?).into_token_stream(),
         DataType::UInt64 => Literal::u64_suffixed(parse(constant)?).into_token_stream(),
+        // A column holds one zero (`flowlog_runtime::arith::OneZero`), and
+        // a literal enters one as written here: `-0.0` is written `0`.
+        // Adding zero changes no other float.
         DataType::Float32 => {
-            let lit = Literal::f32_suffixed(parse(constant)?);
+            let lit = Literal::f32_suffixed(parse::<f32>(constant)? + 0.0);
             quote! { ::flowlog_runtime::ordered_float::OrderedFloat(#lit) }
         }
         DataType::Float64 => {
-            let lit = Literal::f64_suffixed(parse(constant)?);
+            let lit = Literal::f64_suffixed(parse::<f64>(constant)? + 0.0);
             quote! { ::flowlog_runtime::ordered_float::OrderedFloat(#lit) }
         }
         DataType::String => {
@@ -107,6 +110,9 @@ mod tests {
     #[case::unsigned(DataType::UInt8, "255", false, quote! { 255u8 })]
     #[case::float(DataType::Float64, "1.5", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(1.5f64) })]
     #[case::whole_float(DataType::Float32, "2", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(2f32) })]
+    #[case::negative_zero(DataType::Float64, "-0.0", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(0f64) })]
+    #[case::narrow_negative_zero(DataType::Float32, "-0", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(0f32) })]
+    #[case::negative_float(DataType::Float64, "-0.5", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(-0.5f64) })]
     #[case::string(DataType::String, "a", false, quote! { "a".to_string() })]
     #[case::interned_string(
         DataType::String,

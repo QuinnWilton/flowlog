@@ -17,7 +17,9 @@ impl Codegen {
     ///
     /// With `string_intern` set, a string argument resolves from its interned
     /// key to an owned `String`, and a string result is interned back, so the
-    /// user's function sees and returns plain strings either way.
+    /// user's function sees and returns plain strings either way. A float
+    /// result enters a column with one zero, whichever the function
+    /// returned (`flowlog_runtime::arith::OneZero`).
     ///
     /// Returns an internal error when no `.extern fn` declares `name` or the
     /// call's argument count differs from the declaration's: the typechecker
@@ -41,6 +43,7 @@ impl Codegen {
         let param_types: Vec<DataType> =
             udf.params().iter().map(|p| p.data_type().clone()).collect();
         let returns_string = udf.ret_type() == DataType::String;
+        let returns_float = matches!(udf.ret_type(), DataType::Float32 | DataType::Float64);
         if param_types.len() != args.len() {
             return Err(CodegenError::internal(format!(
                 "UDF `{name}` takes {} arguments, got {}",
@@ -68,6 +71,8 @@ impl Codegen {
         let call = quote! { udf::#fn_ident(#(#arg_tokens),*) };
         Ok(if string_intern && returns_string {
             quote! { ::flowlog_runtime::intern::intern(&#call) }
+        } else if returns_float {
+            quote! { ::flowlog_runtime::arith::one_zero(#call) }
         } else {
             call
         })
@@ -114,6 +119,11 @@ mod tests {
                 v.1.clone()
             ))
         }
+    )]
+    #[case::float_result(
+        ".extern fn f(a: int32, b: int32) -> f64",
+        false,
+        quote! { ::flowlog_runtime::arith::one_zero(udf::f(v.0.clone(), v.1.clone())) }
     )]
     #[case::interned_number_result(
         ".extern fn f(a: string, b: int32) -> int32",

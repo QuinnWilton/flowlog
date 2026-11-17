@@ -24,6 +24,7 @@ use ordered_float::OrderedFloat;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::arith::OneZero;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 
@@ -165,7 +166,8 @@ macro_rules! float_scalar {
 
             #[inline]
             fn of_total(total: Self) -> Option<Self> {
-                Some(total)
+                // A total of zeros weighted negatively can be `-0`.
+                Some(total.one_zero())
             }
 
             #[inline]
@@ -189,14 +191,15 @@ pub trait Float: Scalar {
 impl Float for OrderedFloat<f32> {
     #[inline]
     fn from_f64(value: OrderedFloat<f64>) -> Self {
-        OrderedFloat(value.0 as f32)
+        // A mean too small for the width narrows to a zero with its sign.
+        OrderedFloat(value.0 as f32).one_zero()
     }
 }
 
 impl Float for OrderedFloat<f64> {
     #[inline]
     fn from_f64(value: OrderedFloat<f64>) -> Self {
-        value
+        value.one_zero()
     }
 }
 
@@ -719,6 +722,20 @@ mod tests {
             accumulate(narrow).finish(),
             Some(OrderedFloat(expected as f32))
         );
+    }
+
+    /// A mean too small for its column's width narrows to the one zero a
+    /// column holds, not to a zero with the mean's sign; so does a total.
+    #[test]
+    fn a_float_answer_that_is_zero_has_no_sign() {
+        let tiny = OrderedFloat(-f64::MIN_POSITIVE);
+        let narrow = <OrderedFloat<f32> as Float>::from_f64(tiny);
+        assert_eq!(narrow, OrderedFloat(0.0));
+        assert!(narrow.is_sign_positive());
+        let wide = <OrderedFloat<f64> as Float>::from_f64(OrderedFloat(-0.0));
+        assert!(wide.is_sign_positive());
+        let total = <OrderedFloat<f64> as Scalar>::of_total(OrderedFloat(-0.0));
+        assert!(total.is_some_and(|total| total.is_sign_positive()));
     }
 
     /// A float column sums at `f64`, whatever its own width.

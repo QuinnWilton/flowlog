@@ -4,6 +4,7 @@ use ordered_float::OrderedFloat;
 use rusqlite::Row as SqlRow;
 use rusqlite::types::ValueRef;
 
+use crate::arith::OneZero;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::dictionary;
@@ -151,7 +152,7 @@ macro_rules! floats {
                     }
                 };
                 if !number.is_finite() { return Err(refused(index, value, "a finite float")); }
-                Ok(OrderedFloat(number))
+                Ok(OrderedFloat(number.one_zero()))
             }
         }
     )+};

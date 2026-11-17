@@ -7,6 +7,7 @@ use std::fmt;
 
 use ordered_float::OrderedFloat;
 
+use crate::arith::OneZero;
 use crate::error::Position;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
@@ -139,7 +140,8 @@ macro_rules! decode_float_cell {
         impl DecodeCell for OrderedFloat<$ty> {
             #[inline]
             fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {
-                <$ty>::decode_cell(cell, row, column).map(OrderedFloat)
+                // `-0` is a spelling of the one zero a column holds.
+                <$ty>::decode_cell(cell, row, column).map(|cell| OrderedFloat(cell.one_zero()))
             }
         }
     )+};
@@ -303,6 +305,15 @@ mod tests {
         let t: (OrderedFloat<f32>, OrderedFloat<f64>) =
             Decode::decode(&row("0.5,2.25")).expect("row");
         assert_eq!(t, (OrderedFloat(0.5), OrderedFloat(2.25)));
+    }
+
+    /// A cell spelling `-0` decodes to the one zero a column holds.
+    #[test]
+    fn a_float_cells_zero_loses_its_sign() {
+        let t: (OrderedFloat<f32>, OrderedFloat<f64>, OrderedFloat<f64>) =
+            Decode::decode(&row("-0.0,-0,-0.5")).expect("row");
+        assert!(t.0.is_sign_positive() && t.1.is_sign_positive(), "{t:?}");
+        assert_eq!(t.2, OrderedFloat(-0.5));
     }
 
     /// A cell that does not parse names the row, column, and value.

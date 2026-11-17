@@ -15,7 +15,9 @@
 //! but for `div` and `rem`, which panic on a zero divisor. `/` and `%`
 //! truncate toward zero. Float arithmetic is IEEE and total, a zero
 //! divisor included, with one zero: `-0` and `0` are one value to every
-//! comparison, so `/` by either, and `^` of either, answer as for `0`.
+//! comparison, so a float column holds `0` only ([`OneZero`]), and every
+//! float operation here answers `0` where IEEE answers `-0`. An operand is
+//! a column's value, so no operation meets a `-0` either.
 //!
 //! The shifts and `^` follow Souffle but for that. A shift count is
 //! masked to the operand width (`1 bshl 64` is `1 bshl 0` on 64 bits).
@@ -65,6 +67,21 @@ pub trait Arith: Copy {
     ///
     /// Panics on an integer `rhs` of zero.
     fn rem(self, rhs: Self) -> Self;
+}
+
+/// A float as a column holds it.
+///
+/// `-0` and `0` compare equal, hash alike and join, so two rows that
+/// differ only in a zero's sign are one row, and which of them a dedup
+/// keeps is an accident of arrival. A zero's sign would still show: as
+/// text (`-0`), in `1 / x` (`-inf`), in `x ^ -1`. So a column never holds
+/// `-0`: every float is normalized where it enters one, by a decoder, a
+/// literal, an operation's result, a conversion, an aggregate or a UDF,
+/// and nothing that reads a column has a sign of zero to consider.
+pub trait OneZero: Copy {
+    /// `self`, or `0` for `-0`.
+    #[must_use]
+    fn one_zero(self) -> Self;
 }
 
 /// Numeric operand of `^`.
@@ -183,36 +200,50 @@ macro_rules! signed_ops {
 
 macro_rules! float_ops {
     ($($t:ty),*) => {$(
+        impl OneZero for $t {
+            #[inline]
+            fn one_zero(self) -> Self {
+                // `-0 + 0` is `0` under the default rounding, and adding
+                // `0` changes no other float, a NaN included.
+                self + 0.0
+            }
+        }
+        impl OneZero for OrderedFloat<$t> {
+            #[inline]
+            fn one_zero(self) -> Self {
+                OrderedFloat(self.0.one_zero())
+            }
+        }
         impl Pow for OrderedFloat<$t> {
             #[inline]
             fn pow(self, exponent: Self) -> Self {
-                // A zero base has no sign: see `div`.
-                OrderedFloat((self.0 + 0.0).powf(exponent.0))
+                OrderedFloat(self.0.powf(exponent.0)).one_zero()
             }
         }
+        // A product, a quotient and a remainder can each be `-0` (`-1 * 0`,
+        // `0 / -1`, `-1 % 1`). A sum or difference of column values
+        // cannot, and is normalized all the same: one rule for every
+        // operation costs an addition and no argument.
         impl Arith for OrderedFloat<$t> {
             #[inline]
             fn add(self, rhs: Self) -> Self {
-                self + rhs
+                (self + rhs).one_zero()
             }
             #[inline]
             fn sub(self, rhs: Self) -> Self {
-                self - rhs
+                (self - rhs).one_zero()
             }
             #[inline]
             fn mul(self, rhs: Self) -> Self {
-                self * rhs
+                (self * rhs).one_zero()
             }
             #[inline]
             fn div(self, rhs: Self) -> Self {
-                // The two zeros are one value, so a quotient by either
-                // is the same infinity, toward the dividend: `-0 + 0` is
-                // `0`, and adding `0` changes no other float.
-                OrderedFloat(self.0 / (rhs.0 + 0.0))
+                (self / rhs).one_zero()
             }
             #[inline]
             fn rem(self, rhs: Self) -> Self {
-                self % rhs
+                (self % rhs).one_zero()
             }
         }
     )*};
@@ -370,6 +401,12 @@ integer_arith!(u8, u16, u32, u64, i8, i16, i32, i64);
 unsigned_checked!(u8, u16, u32, u64);
 signed_checked!(i8, i16, i32, i64);
 float_checked!(f32, f64);
+
+/// `x` as a column holds it: `0` for a float's `-0`.
+#[inline]
+pub fn one_zero<T: OneZero>(x: T) -> T {
+    x.one_zero()
+}
 
 /// `x + y`.
 #[inline]
@@ -729,36 +766,66 @@ mod tests {
             OrderedFloat(f64::INFINITY)
         );
     }
-    /// The two zeros are one value: a quotient by either is the infinity
-    /// toward the dividend, and a negative power of either is positive.
+    /// A column holds one zero: `-0` enters as `0`, and no other float
+    /// changes, an infinity and a NaN included.
     #[test]
-    fn a_float_zero_divides_and_is_raised_whatever_its_sign() {
-        for zero in [0.0_f64, -0.0] {
-            let zero = OrderedFloat(zero);
-            assert_eq!(div(OrderedFloat(1.0), zero), OrderedFloat(f64::INFINITY));
-            assert_eq!(
-                div(OrderedFloat(-1.0), zero),
-                OrderedFloat(f64::NEG_INFINITY)
-            );
-            assert!(div(zero, zero).is_nan());
-            assert_eq!(pow(zero, OrderedFloat(-1.0)), OrderedFloat(f64::INFINITY));
-            assert_eq!(
-                checked_div(OrderedFloat(1.0), zero),
-                Some(OrderedFloat(f64::INFINITY))
-            );
+    fn a_floats_zero_has_no_sign_in_a_column() {
+        assert!(one_zero(OrderedFloat(-0.0_f64)).is_sign_positive());
+        assert!(one_zero(OrderedFloat(-0.0_f32)).is_sign_positive());
+        assert!(one_zero(-0.0_f64).is_sign_positive());
+        assert!(one_zero(0.0_f64).is_sign_positive());
+        for kept in [
+            -0.5,
+            1.5,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(one_zero(kept).to_bits(), kept.to_bits());
         }
+        assert!(one_zero(f64::NAN).is_nan());
+    }
+
+    /// Every float operation answers `0` where IEEE answers `-0`, so no
+    /// result brings a zero's sign into a column.
+    // Cases: the operation's result, which IEEE gives as `-0`.
+    #[rstest]
+    #[case::product(mul(OrderedFloat(-1.0_f64), OrderedFloat(0.0)))]
+    #[case::quotient(div(OrderedFloat(0.0_f64), OrderedFloat(-1.0)))]
+    #[case::underflow(div(OrderedFloat(-f64::MIN_POSITIVE), OrderedFloat(f64::MAX)))]
+    #[case::remainder(rem(OrderedFloat(-1.0_f64), OrderedFloat(1.0)))]
+    #[case::power(pow(OrderedFloat(-f64::MIN_POSITIVE), OrderedFloat(3.0)))]
+    #[case::sum(add(OrderedFloat(0.0_f64), OrderedFloat(0.0)))]
+    #[case::difference(sub(OrderedFloat(0.5_f64), OrderedFloat(0.5)))]
+    #[case::checked(checked_mul(OrderedFloat(-1.0_f64), OrderedFloat(0.0)).expect("total"))]
+    fn a_float_operation_answers_one_zero(#[case] result: OrderedFloat<f64>) {
+        assert_eq!(result, OrderedFloat(0.0));
+        assert!(result.is_sign_positive(), "{result:?}");
+    }
+
+    /// At 32 bits too.
+    #[test]
+    fn a_32_bit_float_operation_answers_one_zero() {
+        let result = mul(OrderedFloat(-1.0_f32), OrderedFloat(0.0));
+        assert!(result.is_sign_positive(), "{result:?}");
+    }
+
+    /// With one zero in a column, a quotient by zero is the infinity
+    /// toward the dividend, and a negative power of zero is positive.
+    #[test]
+    fn a_float_zero_divides_and_is_raised_as_a_positive_zero() {
+        let zero = one_zero(OrderedFloat(-0.0_f64));
+        assert_eq!(div(OrderedFloat(1.0), zero), OrderedFloat(f64::INFINITY));
         assert_eq!(
-            div(OrderedFloat(1.0_f32), OrderedFloat(-0.0)),
-            OrderedFloat(f32::INFINITY)
+            div(OrderedFloat(-1.0), zero),
+            OrderedFloat(f64::NEG_INFINITY)
         );
-        // Any other divisor divides as it always did.
+        assert!(div(zero, zero).is_nan());
+        assert_eq!(pow(zero, OrderedFloat(-1.0)), OrderedFloat(f64::INFINITY));
+        // Any other divisor divides as IEEE has it.
         assert_eq!(
             div(OrderedFloat(1.0), OrderedFloat(-4.0)),
             OrderedFloat(-0.25)
-        );
-        assert_eq!(
-            div(OrderedFloat(1.0), OrderedFloat(f64::NEG_INFINITY)),
-            OrderedFloat(0.0)
         );
     }
 }

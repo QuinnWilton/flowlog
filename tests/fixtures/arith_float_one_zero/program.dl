@@ -1,0 +1,41 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : arith_float_one_zero
+// Feature : a float column holds one zero, so an output writes `0` for
+//           it, however the zero got there
+// Covers  : a zero of either sign read from a file, at both widths; one
+//           a product and one a quotient made negative; the literal
+//           `-0.0`; `to_float` of a text that spells it; and rows that
+//           differ only in a zero's sign, which are one row
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Sample(name: string, x: f64, narrow: f32)
+.input Sample(IO="file", filename="Sample.csv", delimiter=",")
+
+// 1) Read from a file.
+.decl Read(name: string, x: f64, narrow: f32)
+Read(name, x, narrow) :- Sample(name, x, narrow).
+.output Read
+
+// 2) Computed: IEEE gives `-0` for `0 * -1` and `0 / -2`.
+.decl Product(name: string, p: f64)
+Product(name, x * -1.0) :- Sample(name, x, _).
+.output Product
+
+.decl Quotient(name: string, q: f64)
+Quotient(name, x / -2.0) :- Sample(name, x, _).
+.output Quotient
+
+// 3) Written in the program.
+.decl Written(name: string, z: f64)
+Written(name, -0.0) :- Sample(name, _, _).
+.output Written
+
+// 4) Converted from text: `-0` spells the zero.
+.decl Converted(name: string, z: f64)
+Converted(name, to_float(cat("-", to_string(x)))) :- Sample(name, x, _).
+.output Converted
+
+// 5) One row for the two zeros.
+.decl Zero(x: f64)
+Zero(x) :- Sample(_, x, _), x = 0.0.
+.output Zero

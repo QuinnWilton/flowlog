@@ -12,6 +12,7 @@
 
 use ordered_float::OrderedFloat;
 
+use crate::arith::OneZero;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 
@@ -36,10 +37,8 @@ pub fn substr_defined(text: &str, start: i32, len: i32) -> bool {
 /// A value `to_string` writes: an integer of any width, a float of
 /// either, or a bool.
 pub trait ToText {
-    /// The value's text, as Rust writes it, except that a float's zero
-    /// is `0` whatever its sign. The two zeros are one value to every
-    /// comparison, join and `hash`, and one value has one text: a rule
-    /// would otherwise tell them apart by `to_string` alone.
+    /// The value's text, as Rust writes it. A float's zero is `0`: a
+    /// column holds no other (`arith::OneZero`).
     fn to_text(&self) -> String;
 }
 
@@ -61,11 +60,7 @@ macro_rules! float_to_text {
         impl ToText for OrderedFloat<$ty> {
             #[inline]
             fn to_text(&self) -> String {
-                if self.0 == 0.0 {
-                    String::from("0")
-                } else {
-                    self.0.to_string()
-                }
+                self.0.to_string()
             }
         }
     )*};
@@ -151,7 +146,8 @@ impl ToFloat for str {
 
     #[inline]
     fn to_float(&self) -> OrderedFloat<f64> {
-        OrderedFloat(float_of_text(self).unwrap_or(0.0))
+        // `-0` and `-0.0e5` spell the zero a column does not hold.
+        OrderedFloat(float_of_text(self).unwrap_or(0.0)).one_zero()
     }
 }
 
@@ -335,6 +331,17 @@ mod tests {
     }
 
     // Cases: value, its `int32` where it has one.
+    /// A text that spells `-0` converts to the one zero a column holds.
+    #[test]
+    fn to_float_of_a_negative_zeros_text_has_no_sign() {
+        for text in ["-0", "-0.0", "-0e5"] {
+            let zero = text.to_float();
+            assert_eq!(zero, OrderedFloat(0.0), "{text}");
+            assert!(zero.is_sign_positive(), "{text}");
+        }
+        assert_eq!("-0.5".to_float(), OrderedFloat(-0.5));
+    }
+
     #[rstest]
     #[case::whole(3.0, Some(3))]
     #[case::drops_the_fraction(1.7, Some(1))]
@@ -366,9 +373,8 @@ mod tests {
     /// value is written as Rust writes it.
     #[test]
     fn to_text_writes_either_zero_as_zero() {
-        assert_eq!(OrderedFloat(-0.0_f64).to_text(), "0");
         assert_eq!(OrderedFloat(0.0_f64).to_text(), "0");
-        assert_eq!(OrderedFloat(-0.0_f32).to_text(), "0");
+        assert_eq!(OrderedFloat(0.0_f32).to_text(), "0");
         assert_eq!(OrderedFloat(-0.5_f64).to_text(), "-0.5");
         assert_eq!(OrderedFloat(0.1_f32).to_text(), "0.1");
         assert_eq!(OrderedFloat(1e21_f64).to_text(), "1000000000000000000000");

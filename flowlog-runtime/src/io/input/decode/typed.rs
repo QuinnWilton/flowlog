@@ -5,6 +5,7 @@
 
 use ordered_float::OrderedFloat;
 
+use crate::arith::OneZero;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::intern;
@@ -49,17 +50,18 @@ impl DecodeField<String> for Symbol {
     }
 }
 
+// A host's `-0.0` is the one zero a column holds.
 impl DecodeField<f32> for OrderedFloat<f32> {
     #[inline]
     fn decode_field(field: &f32) -> Self {
-        OrderedFloat(*field)
+        OrderedFloat(field.one_zero())
     }
 }
 
 impl DecodeField<f64> for OrderedFloat<f64> {
     #[inline]
     fn decode_field(field: &f64) -> Self {
-        OrderedFloat(*field)
+        OrderedFloat(field.one_zero())
     }
 }
 
@@ -158,6 +160,14 @@ mod tests {
         OrderedFloat<T>: Debug + PartialEq + DecodeField<T>,
     {
         assert_eq!(OrderedFloat::<T>::decode_field(&field), expected);
+    }
+
+    /// A host's `-0.0` enters a column as the one zero it holds.
+    #[test]
+    fn a_float_fields_zero_loses_its_sign() {
+        assert!(OrderedFloat::<f64>::decode_field(&-0.0).is_sign_positive());
+        assert!(OrderedFloat::<f32>::decode_field(&-0.0).is_sign_positive());
+        assert_eq!(OrderedFloat::<f64>::decode_field(&-0.5), OrderedFloat(-0.5));
     }
 
     #[test]
