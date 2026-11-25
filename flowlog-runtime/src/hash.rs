@@ -1,9 +1,10 @@
-//! `hash(v1, ..., vn)`: a 64-bit id of a sequence of values, the same in
-//! every engine, on every platform and in every run.
+//! `hash(v1, ..., vn)` and `hash128(v1, ..., vn)`: an id of a sequence of
+//! values, of 64 bits or of 128, the same in every engine, on every
+//! platform and in every run.
 //!
-//! The id is the first eight bytes, read big-endian, of the SHA-256 digest
-//! of the values' encodings laid end to end. Each value encodes as a tag
-//! byte followed by its contents:
+//! The id is the first eight bytes, or the first sixteen, read big-endian,
+//! of the SHA-256 digest of the values' encodings laid end to end. Each
+//! value encodes as a tag byte followed by its contents:
 //!
 //! | Value | Encoding |
 //! |-------|----------|
@@ -11,6 +12,7 @@
 //! | float of either width | `f`, then the value as an `f64`'s big-endian bits |
 //! | string | `s`, then its UTF-8 length in bytes as a 64-bit big-endian, then the bytes |
 //! | bool | `b`, then `1` for `true` or `0` for `false` |
+//! | 128-bit id | `d`, then its 128 bits big-endian |
 //!
 //! An encoding is decided by the value, not by its column's type: `1` hashes
 //! alike as an `int8` and a `uint64`, and an `f32` as the `f64` it widens to
@@ -21,13 +23,16 @@
 //!
 //! SHA-256 is chosen for its specification, not its strength: any
 //! implementation of it, the BEAM's `:crypto` among them, computes the same
-//! ids, and over 10 million distinct values two share an id with a
-//! probability of about 3 × 10⁻⁶.
+//! ids. Over 10 million distinct values two share a 64-bit id with a
+//! probability of about 3 × 10⁻⁶, and a 128-bit id with one of about
+//! 10⁻²⁵: a program that cannot afford the first takes the second and
+//! treats equal ids as equal values.
 
 use ordered_float::OrderedFloat;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 
@@ -80,13 +85,37 @@ impl Hasher {
         self
     }
 
-    /// The id of the values absorbed so far.
+    /// Absorbs a 128-bit id by its bits, under a tag of its own: an
+    /// integer's encoding is a signed 128 bits and cannot hold one.
+    pub fn id(mut self, bits: u128) -> Self {
+        self.0.update(b"d");
+        self.0.update(bits.to_be_bytes());
+        self
+    }
+
+    /// The 64-bit id of the values absorbed so far.
     #[must_use]
     pub fn finish(self) -> u64 {
         let digest = self.0.finalize();
         let mut head = [0; 8];
         head.copy_from_slice(&digest[..8]);
         u64::from_be_bytes(head)
+    }
+
+    /// The 128-bit id of the values absorbed so far, whose high half is
+    /// their 64-bit id.
+    #[must_use]
+    pub fn finish128(self) -> u128 {
+        let digest = self.0.finalize();
+        let mut head = [0; 16];
+        head.copy_from_slice(&digest[..16]);
+        u128::from_be_bytes(head)
+    }
+
+    /// The 128-bit id of the values absorbed so far, interned: `hash128`.
+    #[must_use]
+    pub fn finish_id(self) -> Id {
+        Id::of(self.finish128())
     }
 }
 
@@ -150,6 +179,13 @@ impl Field for Symbol {
     }
 }
 
+impl Field for Id {
+    #[inline]
+    fn absorb(self, hasher: Hasher) -> Hasher {
+        hasher.id(self.bits())
+    }
+}
+
 impl Field for &str {
     #[inline]
     fn absorb(self, hasher: Hasher) -> Hasher {
@@ -189,6 +225,85 @@ mod tests {
     )]
     fn ids_are_the_specified_ones(#[case] hasher: Hasher, #[case] id: u64) {
         assert_eq!(hasher.finish(), id);
+    }
+
+    /// 128-bit ids computed on the BEAM, as
+    /// `<<id::128, _::binary>> = :crypto.hash(:sha256, encoding)`, an id
+    /// among the values as `d` and its sixteen bytes. `nested` is the id
+    /// of a value that holds another's.
+    #[rstest]
+    #[case::nothing(Hasher::new(), 302_652_579_918_965_577_886_386_472_538_583_578_916)]
+    #[case::empty_text(
+        Hasher::new().text(""),
+        157_899_815_824_198_774_456_252_631_403_076_753_103
+    )]
+    #[case::text(
+        Hasher::new().text("hello"),
+        329_877_541_593_997_757_422_520_266_619_698_261_676
+    )]
+    #[case::one(
+        Hasher::new().integer(1),
+        300_756_647_272_532_938_241_368_888_159_139_802_587
+    )]
+    #[case::minus_one(
+        Hasher::new().integer(-1),
+        232_367_704_514_416_272_474_726_432_419_771_226_225
+    )]
+    #[case::largest_u64(
+        Hasher::new().field(u64::MAX),
+        107_292_346_836_585_272_288_254_357_431_317_767_176
+    )]
+    #[case::one_and_a_half(
+        Hasher::new().float(1.5),
+        225_205_526_700_485_909_918_837_438_963_482_344_100
+    )]
+    #[case::truth(
+        Hasher::new().boolean(true),
+        21_239_983_488_308_396_937_659_902_433_926_230_135
+    )]
+    #[case::constructor(
+        Hasher::new().text("Called").integer(7).text("ctx"),
+        101_224_973_186_809_550_226_407_530_676_825_973_053
+    )]
+    #[case::an_id(
+        Hasher::new().id(0),
+        337_140_799_939_060_241_126_031_056_614_464_403_923
+    )]
+    #[case::largest_id(
+        Hasher::new().id(u128::MAX),
+        181_998_404_881_857_194_665_501_112_449_045_841_206
+    )]
+    #[case::nested(
+        Hasher::new()
+            .text("mfa")
+            .field(Hasher::new().text("module.mod").text("Elixir.Enum").finish_id())
+            .text("map")
+            .integer(2),
+        14_617_241_140_984_284_201_461_138_754_685_234_676
+    )]
+    fn wide_ids_are_the_specified_ones(#[case] hasher: Hasher, #[case] id: u128) {
+        assert_eq!(hasher.clone().finish128(), id);
+        assert_eq!(hasher.finish_id().bits(), id);
+    }
+
+    /// One digest gives both ids: the 64-bit one is the 128-bit one's
+    /// high half.
+    #[test]
+    fn the_narrow_id_is_the_wide_ids_high_half() {
+        let hasher = Hasher::new().text("Called").integer(7);
+        assert_eq!(
+            u128::from(hasher.clone().finish()),
+            hasher.finish128() >> 64
+        );
+    }
+
+    /// An id's tag sets it apart from the integer its bits spell.
+    #[test]
+    fn an_id_is_told_apart_from_an_integer() {
+        assert_ne!(
+            Hasher::new().id(5).finish128(),
+            Hasher::new().integer(5).finish128()
+        );
     }
 
     #[test]

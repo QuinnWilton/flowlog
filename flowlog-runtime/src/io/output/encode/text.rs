@@ -11,6 +11,7 @@ use std::io::Write;
 
 use ordered_float::OrderedFloat;
 
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
@@ -139,6 +140,19 @@ impl EncodeField for Symbol {
         integers: &mut itoa::Buffer,
     ) -> io::Result<()> {
         resolve(*self).encode_field::<DEBUG, _>(out, integers)
+    }
+}
+
+/// An id is written as the decimal number its 128 bits spell, which is
+/// what an id column reads.
+impl EncodeField for Id {
+    #[inline]
+    fn encode_field<const DEBUG: bool, W: Write>(
+        &self,
+        out: &mut W,
+        integers: &mut itoa::Buffer,
+    ) -> io::Result<()> {
+        out.write_all(integers.format(self.bits()).as_bytes())
     }
 }
 

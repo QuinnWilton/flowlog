@@ -1,8 +1,9 @@
-//! Thread-safe string interning.
+//! Thread-safe interning of strings and of 128-bit ids.
 //!
 //! [`intern`] and [`resolve`] answer a repeated lookup from caches owned by
 //! the calling thread and fall back to the shared [`INTERNER`], a table that
-//! numbers every distinct string by a [`Symbol`].
+//! numbers every distinct string by a [`Symbol`]. [`Id`] numbers 128-bit
+//! values the same way, in a table of its own.
 
 use std::cell::Cell;
 use std::hash::BuildHasher;
@@ -17,7 +18,10 @@ use crate::intern::table::Interner;
 
 #[cfg(feature = "sqlite")]
 pub mod dictionary;
+mod id;
 mod table;
+
+pub use id::Id;
 
 // =============================================================================
 // Symbol

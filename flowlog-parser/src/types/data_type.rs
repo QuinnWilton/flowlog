@@ -13,7 +13,7 @@ use std::str::FromStr;
 
 /// The type vocabulary of FlowLog programs.
 ///
-/// Twelve scalar primitives and fixed tuples are the column types a
+/// Thirteen scalar primitives and fixed tuples are the column types a
 /// `.decl` can declare; `IntLit`/`FloatLit` type not-yet-pinned
 /// literals and never survive type checking.
 ///
@@ -41,6 +41,11 @@ pub enum DataType {
     /// UTF-8 string.
     String,
     Bool,
+    /// A 128-bit id: a value that names something and counts nothing. Ids
+    /// are compared with `=` and `!=` and joined; they have no order and
+    /// no arithmetic. `hash128` makes one, `id_with` and `id_low` write
+    /// and read its low bits, and an integer literal spells one.
+    Id128,
     /// Fixed-arity tuple column; fields may nest but not recurse.
     FixedTuple(Vec<DataType>),
 }
@@ -51,7 +56,7 @@ pub enum DataType {
 ///
 /// A row's position is also the primitive's [`TypeId`](super::TypeId),
 /// so row order must not change.
-pub(super) const PRIM_NAMES: [(DataType, &[&str]); 12] = [
+pub(super) const PRIM_NAMES: [(DataType, &[&str]); 13] = [
     (DataType::Int8, &["int8"]),
     (DataType::Int16, &["int16"]),
     (DataType::Int32, &["int32", "number"]),
@@ -64,6 +69,7 @@ pub(super) const PRIM_NAMES: [(DataType, &[&str]); 12] = [
     (DataType::Float64, &["f64"]),
     (DataType::String, &["string", "symbol"]),
     (DataType::Bool, &["bool"]),
+    (DataType::Id128, &["id128"]),
 ];
 
 impl DataType {
@@ -85,6 +91,13 @@ impl DataType {
                 | Self::UInt32
                 | Self::UInt64
         )
+    }
+
+    /// Returns `true` for the types an integer literal can spell a value
+    /// of: every integer type, and `id128`, whose values are written as
+    /// the numbers their bits make.
+    pub(crate) fn spelled_by_integers(&self) -> bool {
+        self.is_integer() || matches!(self, Self::Id128)
     }
 
     /// Returns `true` for floating-point types.
@@ -120,7 +133,7 @@ impl DataType {
     pub(crate) fn merge(&self, other: &Self) -> Option<Self> {
         match (self, other) {
             (x, y) if x == y => Some(x.clone()),
-            (Self::IntLit, t) | (t, Self::IntLit) if t.is_integer() => Some(t.clone()),
+            (Self::IntLit, t) | (t, Self::IntLit) if t.spelled_by_integers() => Some(t.clone()),
             (Self::FloatLit, t) | (t, Self::FloatLit) if t.is_float() => Some(t.clone()),
             _ => None,
         }
@@ -128,10 +141,11 @@ impl DataType {
 
     /// Returns `true` if a value of this type can inhabit a column of
     /// type `expected`: a polymorphic literal family fits any concrete
-    /// width of its family; anything else must match exactly.
+    /// width of its family, and an integer literal an `id128` too;
+    /// anything else must match exactly.
     pub(crate) fn fits(&self, expected: &DataType) -> bool {
         match self {
-            Self::IntLit => expected.is_integer(),
+            Self::IntLit => expected.spelled_by_integers(),
             Self::FloatLit => expected.is_float(),
             t => t == expected,
         }
@@ -164,7 +178,7 @@ impl FromStr for DataType {
                     "Parser error: '{s}'. Invalid data type. Expected one of: \
                     int8, int16, int32 (number), int64, \
                     uint8, uint16, uint32 (unsigned), uint64, \
-                    f32 (float), f64, string (symbol), bool."
+                    f32 (float), f64, string (symbol), bool, id128."
                 )
             })
     }
@@ -213,7 +227,7 @@ mod tests {
 
     /// Every concrete scalar variant (the lit families and tuples are
     /// covered case-by-case where their behavior differs).
-    const ALL: [DataType; 12] = [
+    const ALL: [DataType; 13] = [
         DataType::Int8,
         DataType::Int16,
         DataType::Int32,
@@ -226,6 +240,7 @@ mod tests {
         DataType::Float64,
         DataType::String,
         DataType::Bool,
+        DataType::Id128,
     ];
 
     #[test]
@@ -274,6 +289,7 @@ mod tests {
     #[case(DataType::Float64, (false, true, true, false, false))]
     #[case(DataType::String, (false, false, false, false, false))]
     #[case(DataType::Bool, (false, false, false, false, false))]
+    #[case(DataType::Id128, (false, false, false, false, false))]
     #[case(DataType::FixedTuple(vec![DataType::Int32]), (false, false, false, true, false))]
     // The public predicates answer for concrete types only; the lit
     // families classify as nothing.
@@ -339,6 +355,11 @@ mod tests {
         assert_eq!(Int32.merge(&Float32), None);
         assert_eq!(Bool.merge(&IntLit), None);
 
+        // An integer literal spells an id, and an id meets no number.
+        assert_eq!(IntLit.merge(&Id128), Some(Id128));
+        assert_eq!(Id128.merge(&UInt64), None);
+        assert_eq!(FloatLit.merge(&Id128), None);
+
         // Tuples (reachable via tuple-typed variables in comparisons):
         // structural equality merges, anything else rejects.
         let pair = FixedTuple(vec![Int32, String]);
@@ -350,7 +371,8 @@ mod tests {
     #[test]
     fn fits_lit_families_and_exact_match() {
         use DataType::*;
-        assert!(IntLit.fits(&Int8) && IntLit.fits(&UInt64));
+        assert!(IntLit.fits(&Int8) && IntLit.fits(&UInt64) && IntLit.fits(&Id128));
+        assert!(!UInt64.fits(&Id128) && !Id128.fits(&UInt64));
         assert!(FloatLit.fits(&Float32) && FloatLit.fits(&Float64));
         assert!(!IntLit.fits(&Float32) && !FloatLit.fits(&Int32));
         assert!(Int32.fits(&Int32) && !Int32.fits(&Int64));

@@ -236,7 +236,8 @@ pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
 }
 
 /// Returns a column's user-facing Rust type: its scalar type as declared,
-/// whatever the interning, and a tuple column as a nested tuple.
+/// whatever the interning, an id as its 128 bits, and a tuple column as a
+/// nested tuple.
 ///
 /// # Panics
 ///
@@ -256,6 +257,7 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
         DataType::Float64 => quote! { f64 },
         DataType::String => quote! { String },
         DataType::Bool => quote! { bool },
+        DataType::Id128 => quote! { u128 },
         DataType::FixedTuple(fields) => user_tuple_tokens(fields),
         DataType::IntLit | DataType::FloatLit => {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
@@ -276,8 +278,9 @@ pub(crate) fn row_is_copy(types: &[DataType], string_intern: bool) -> bool {
 }
 
 /// Returns a column's internal Rust type: a float wrapped in `OrderedFloat`
-/// so it orders totally, a string as its `Symbol` key under interning, and
-/// every other scalar as its user-facing type.
+/// so it orders totally, a string as its `Symbol` key under interning, an
+/// id as its interned key always, and every other scalar as its
+/// user-facing type.
 ///
 /// # Panics
 ///
@@ -287,6 +290,7 @@ pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> Toke
         DataType::Float32 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f32> },
         DataType::Float64 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f64> },
         DataType::String if string_intern => quote! { ::flowlog_runtime::intern::Symbol },
+        DataType::Id128 => quote! { ::flowlog_runtime::intern::Id },
         DataType::FixedTuple(fields) => internal_tuple_tokens(fields, string_intern),
         DataType::String
         | DataType::Int8

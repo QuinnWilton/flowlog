@@ -133,7 +133,8 @@ pub(super) fn eval_compare(op: &ComparisonOperator, a: &Constant, b: &Constant) 
         // (interning), and the typechecker forbids ordering on bool. Bool
         // spellings are canonical (`True`/`False`) and string spellings are
         // the decoded contents, so spelling equality is value equality.
-        DataType::Bool | DataType::String => bool_eq(op, a.text() == b.text()),
+        // An id's spelling is canonical once pinned, and ids have no order.
+        DataType::Bool | DataType::String | DataType::Id128 => bool_eq(op, a.text() == b.text()),
         _ => None,
     }
 }

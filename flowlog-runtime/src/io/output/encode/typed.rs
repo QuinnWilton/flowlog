@@ -5,6 +5,7 @@
 
 use ordered_float::OrderedFloat;
 
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
@@ -42,6 +43,16 @@ impl Encode<Symbol> for TypedEncoder {
     #[inline]
     fn encode(&mut self, src: Symbol) -> Self::Output {
         resolve(src).to_owned()
+    }
+}
+
+/// A host is handed an id as its 128 bits.
+impl Encode<Id> for TypedEncoder {
+    type Output = u128;
+
+    #[inline]
+    fn encode(&mut self, src: Id) -> Self::Output {
+        src.bits()
     }
 }
 

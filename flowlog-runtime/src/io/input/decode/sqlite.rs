@@ -6,6 +6,7 @@ use rusqlite::types::ValueRef;
 
 use crate::arith::OneZero;
 use crate::error::RuntimeError;
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::dictionary;
 use crate::intern::intern;
@@ -133,6 +134,27 @@ impl ReadSqlite for Symbol {
             .ok()
             .and_then(Symbol::from_ordinal)
             .filter(|symbol| dictionary::numbers_loaded(*symbol))
+            .ok_or_else(|| refused(index, value, expected))
+    }
+}
+
+/// An id is stored as the decimal text of its 128 bits, which no SQLite
+/// integer holds.
+impl ReadSqlite for Id {
+    const COLUMNS: usize = 1;
+    fn read<const DICTIONARY: bool>(
+        row: &SqlRow<'_>,
+        column: &mut usize,
+    ) -> Result<Self, RuntimeError> {
+        let (index, value) = cell(row, column)?;
+        let expected = "the decimal text of a 128-bit id";
+        let ValueRef::Text(bytes) = value else {
+            return Err(refused(index, value, expected));
+        };
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<u128>().ok())
+            .map(Id::of)
             .ok_or_else(|| refused(index, value, expected))
     }
 }

@@ -65,7 +65,7 @@ pub(crate) struct TypeRegistry {
 }
 
 impl TypeRegistry {
-    /// Pre-populated with the 12 built-in primitives.
+    /// Pre-populated with the built-in primitives.
     #[must_use]
     pub(crate) fn new() -> Self {
         let mut reg = Self {

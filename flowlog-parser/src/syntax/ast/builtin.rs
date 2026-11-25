@@ -2,7 +2,7 @@
 //!
 //! - [`BuiltinOperator`]: the intrinsic operators (`strlen`, `substr`,
 //!   `ord`, `to_string`, `to_number`, `cat`, `hash`, `min`, `max`,
-//!   `to_float`, `ftoi`).
+//!   `to_float`, `ftoi`, `hash128`, `id_with`, `id_low`).
 //! - [`BuiltinCall`]: an operator applied to argument expressions.
 
 use std::fmt;
@@ -49,6 +49,16 @@ pub enum BuiltinOperator {
     /// `ftoi(x) -> int32`: a float with its fraction dropped; partial,
     /// over the domain `flowlog_runtime::builtin::Ftoi` gives.
     Ftoi,
+    /// `hash128(v1, ..., vn) -> id128`: a 128-bit id of the values, one
+    /// or more of any scalar type, that every engine computes alike, as
+    /// `flowlog_runtime::hash` specifies it.
+    Hash128,
+    /// `id_with(id, width, low) -> id128`: `id` with its low `width` bits
+    /// replaced by those of the integer `low`, as
+    /// `flowlog_runtime::intern::Id::with` specifies it.
+    IdWith,
+    /// `id_low(id) -> uint64`: the low 64 bits of an id.
+    IdLow,
 }
 
 /// How many arguments a built-in takes.
@@ -95,7 +105,10 @@ impl BuiltinOperator {
             | BuiltinOperator::Cat
             | BuiltinOperator::Hash
             | BuiltinOperator::Min
-            | BuiltinOperator::Max => false,
+            | BuiltinOperator::Max
+            | BuiltinOperator::Hash128
+            | BuiltinOperator::IdWith
+            | BuiltinOperator::IdLow => false,
         }
     }
 
@@ -114,6 +127,9 @@ impl BuiltinOperator {
             BuiltinOperator::Max => "max",
             BuiltinOperator::ToFloat => "to_float",
             BuiltinOperator::Ftoi => "ftoi",
+            BuiltinOperator::Hash128 => "hash128",
+            BuiltinOperator::IdWith => "id_with",
+            BuiltinOperator::IdLow => "id_low",
         }
     }
 
@@ -125,7 +141,7 @@ impl BuiltinOperator {
     /// gives their calls a rule of their own (`extremum_call`).
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 11] = [
+        const VALUE_BUILTINS: [BuiltinOperator; 14] = [
             BuiltinOperator::Strlen,
             BuiltinOperator::Substr,
             BuiltinOperator::Ord,
@@ -137,6 +153,9 @@ impl BuiltinOperator {
             BuiltinOperator::Max,
             BuiltinOperator::ToFloat,
             BuiltinOperator::Ftoi,
+            BuiltinOperator::Hash128,
+            BuiltinOperator::IdWith,
+            BuiltinOperator::IdLow,
         ];
         VALUE_BUILTINS.into_iter().find(|op| op.keyword() == name)
     }
@@ -148,9 +167,10 @@ impl BuiltinOperator {
     pub fn arity(self) -> Arity {
         let params = self.param_allowed_types().len();
         match self {
-            BuiltinOperator::Hash | BuiltinOperator::Min | BuiltinOperator::Max => {
-                Arity::AtLeast(params)
-            }
+            BuiltinOperator::Hash
+            | BuiltinOperator::Hash128
+            | BuiltinOperator::Min
+            | BuiltinOperator::Max => Arity::AtLeast(params),
             BuiltinOperator::Strlen
             | BuiltinOperator::Substr
             | BuiltinOperator::Ord
@@ -158,7 +178,9 @@ impl BuiltinOperator {
             | BuiltinOperator::ToNumber
             | BuiltinOperator::Cat
             | BuiltinOperator::ToFloat
-            | BuiltinOperator::Ftoi => Arity::Exactly(params),
+            | BuiltinOperator::Ftoi
+            | BuiltinOperator::IdWith
+            | BuiltinOperator::IdLow => Arity::Exactly(params),
         }
     }
 
@@ -207,6 +229,33 @@ impl BuiltinOperator {
             DataType::String,
             DataType::Bool,
         ];
+        // An id among a 128-bit id's values is how a value holding another
+        // is given its own id.
+        const HASH128_INPUTS: &[DataType] = &[
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::String,
+            DataType::Bool,
+            DataType::Id128,
+        ];
+        const INTEGERS: &[DataType] = &[
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+        ];
         const NUMBERS: &[DataType] = &[
             DataType::Int8,
             DataType::Int16,
@@ -245,6 +294,9 @@ impl BuiltinOperator {
             BuiltinOperator::Min | BuiltinOperator::Max => &[NUMBERS, NUMBERS],
             BuiltinOperator::ToFloat => &[TO_FLOAT_INPUTS],
             BuiltinOperator::Ftoi => &[&[DataType::Float32, DataType::Float64]],
+            BuiltinOperator::Hash128 => &[HASH128_INPUTS],
+            BuiltinOperator::IdWith => &[&[DataType::Id128], INTEGERS, INTEGERS],
+            BuiltinOperator::IdLow => &[&[DataType::Id128]],
         }
     }
 
@@ -260,7 +312,8 @@ impl BuiltinOperator {
             BuiltinOperator::Substr | BuiltinOperator::ToString | BuiltinOperator::Cat => {
                 Some(DataType::String)
             }
-            BuiltinOperator::Hash => Some(DataType::UInt64),
+            BuiltinOperator::Hash | BuiltinOperator::IdLow => Some(DataType::UInt64),
+            BuiltinOperator::Hash128 | BuiltinOperator::IdWith => Some(DataType::Id128),
             BuiltinOperator::ToFloat => Some(DataType::Float64),
             BuiltinOperator::Min | BuiltinOperator::Max => None,
         }
@@ -374,6 +427,9 @@ mod tests {
     #[case(BuiltinOperator::Max)]
     #[case(BuiltinOperator::ToFloat)]
     #[case(BuiltinOperator::Ftoi)]
+    #[case(BuiltinOperator::Hash128)]
+    #[case(BuiltinOperator::IdWith)]
+    #[case(BuiltinOperator::IdLow)]
     fn keyword_round_trips_through_from_keyword(#[case] op: BuiltinOperator) {
         assert_eq!(BuiltinOperator::from_keyword(op.keyword()), Some(op));
     }
@@ -436,6 +492,24 @@ mod tests {
         Arity::Exactly(1),
         Some(DataType::Int32)
     )]
+    #[case(
+        BuiltinOperator::Hash128,
+        "hash128",
+        Arity::AtLeast(1),
+        Some(DataType::Id128)
+    )]
+    #[case(
+        BuiltinOperator::IdWith,
+        "id_with",
+        Arity::Exactly(3),
+        Some(DataType::Id128)
+    )]
+    #[case(
+        BuiltinOperator::IdLow,
+        "id_low",
+        Arity::Exactly(1),
+        Some(DataType::UInt64)
+    )]
     fn operator_signature(
         #[case] op: BuiltinOperator,
         #[case] keyword: &str,
@@ -469,6 +543,38 @@ mod tests {
             assert!(!types.iter().any(|t| matches!(t, DataType::FixedTuple(_))));
         }
         assert_eq!(BuiltinOperator::Strlen.param_types(1), None);
+    }
+
+    /// A `hash128` takes what a `hash` takes and an id besides, which a
+    /// `hash` does not: a 64-bit id of a 128-bit one would only narrow it.
+    /// Nothing but an id has low bits to write or read.
+    #[test]
+    fn ids_are_hashed_into_ids_and_read_by_their_own_built_ins() {
+        for index in [0, 1, 7] {
+            let types = BuiltinOperator::Hash128.param_types(index).unwrap();
+            assert!(types.contains(&DataType::String));
+            assert!(types.contains(&DataType::Id128));
+        }
+        assert!(
+            !BuiltinOperator::Hash
+                .param_types(0)
+                .unwrap()
+                .contains(&DataType::Id128)
+        );
+        assert_eq!(
+            BuiltinOperator::IdWith.param_types(0).unwrap(),
+            [DataType::Id128]
+        );
+        for index in [1, 2] {
+            let types = BuiltinOperator::IdWith.param_types(index).unwrap();
+            assert!(types.contains(&DataType::UInt64));
+            assert!(types.contains(&DataType::Int32));
+            assert!(!types.contains(&DataType::Id128));
+        }
+        assert_eq!(
+            BuiltinOperator::IdLow.param_types(0).unwrap(),
+            [DataType::Id128]
+        );
     }
 
     /// `min` and `max` take numbers alone, and `to_float` a number or a

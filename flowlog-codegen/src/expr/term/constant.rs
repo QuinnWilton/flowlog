@@ -62,6 +62,11 @@ pub(crate) fn const_to_token(
             })?;
             quote! { #b }
         }
+        // An id column holds the interned key of its bits.
+        DataType::Id128 => {
+            let bits = Literal::u128_suffixed(parse(constant)?);
+            quote! { ::flowlog_runtime::intern::Id::of(#bits) }
+        }
         DataType::IntLit | DataType::FloatLit => {
             return Err(CodegenError::internal(format!(
                 "polymorphic literal {constant:?} reached codegen; \
@@ -119,6 +124,12 @@ mod tests {
         "a",
         true,
         quote! { ::flowlog_runtime::intern::intern("a") }
+    )]
+    #[case::id(
+        DataType::Id128,
+        "340282366920938463463374607431768211455",
+        false,
+        quote! { ::flowlog_runtime::intern::Id::of(340282366920938463463374607431768211455u128) }
     )]
     #[case::true_bool(DataType::Bool, "True", false, quote! { true })]
     #[case::false_bool(DataType::Bool, "False", false, quote! { false })]

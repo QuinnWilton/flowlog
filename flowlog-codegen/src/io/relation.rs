@@ -157,7 +157,8 @@ fn resolve_string_leaves(access: &TokenStream, data_type: &DataType) -> TokenStr
         | DataType::UInt64
         | DataType::Float32
         | DataType::Float64
-        | DataType::Bool => access.clone(),
+        | DataType::Bool
+        | DataType::Id128 => access.clone(),
     }
 }
 

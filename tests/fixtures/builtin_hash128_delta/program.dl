@@ -1,0 +1,23 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_hash128_delta
+// Feature : `id128` columns across epochs: an id a command spells joins the
+//           id `hash128` computes, as it is inserted and deleted. The
+//           expected ids were computed on the BEAM with
+//           `:crypto.hash(:sha256, encoding)`.
+// Covers  : an id inserted before and after the value it names, deleted
+//           and inserted again, and an id that names nothing.
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Name(name: symbol) mutable
+.input Name(IO="command")
+
+.decl Known(id: id128) mutable
+.input Known(IO="command")
+
+.decl Made(id: id128, name: symbol)
+Made(hash128("Called", name), name) :- Name(name).
+.output Made
+
+.decl Named(name: symbol)
+Named(name) :- Known(id), Made(id, name).
+.output Named

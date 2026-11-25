@@ -7,6 +7,7 @@ use ordered_float::OrderedFloat;
 
 use crate::arith::OneZero;
 use crate::error::RuntimeError;
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::intern;
 use crate::io::input::decode::Decode;
@@ -47,6 +48,14 @@ impl DecodeField<String> for Symbol {
     #[inline]
     fn decode_field(field: &String) -> Self {
         intern(field)
+    }
+}
+
+/// A host hands an id over as its 128 bits.
+impl DecodeField<u128> for Id {
+    #[inline]
+    fn decode_field(field: &u128) -> Self {
+        Id::of(*field)
     }
 }
 

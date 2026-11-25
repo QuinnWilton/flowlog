@@ -1,0 +1,17 @@
+begin
+insert known 8414900937220459320227280042404878252
+insert known 7
+commit
+begin
+insert name alice
+insert name bob
+commit
+begin
+delete known 8414900937220459320227280042404878252
+insert known 188465649545017843524343201360046987486
+commit
+begin
+insert known 8414900937220459320227280042404878252
+delete name bob
+commit
+quit

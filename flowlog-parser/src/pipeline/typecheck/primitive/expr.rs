@@ -417,6 +417,59 @@ mod tests {
         // Negative: Bool rejects every arithmetic op.
         assert!(check_arith_op(&Bool, &Plus, span).is_err());
         assert!(check_arith_op(&Bool, &Multiply, span).is_err());
+
+        // Negative: an id is no number, whatever spells it.
+        assert!(check_arith_op(&Id128, &Plus, span).is_err());
+        assert!(check_arith_op(&Id128, &BitAnd, span).is_err());
+    }
+
+    /// A program over ids: one built by `hash128` from a string and
+    /// another id, its low bits written and read, and one spelled by a
+    /// literal past 64 bits, which pins to the id it is compared with.
+    #[test]
+    fn ids_are_built_read_and_spelled() {
+        let src = "\
+            .type thing <: id128\n\
+            .decl In(s: symbol, t: thing)\n\
+            .decl Out(t: thing, low: uint64)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(as(id_with(hash128(\"thing\", s, t), 2, 1), thing), id_low(t)) :- \
+              In(s, t), t != as(340282366920938463463374607431768211455, thing).\n";
+        let program = checked(src).expect("type-check should succeed");
+        let cmp = match &program.rules()[0].rhs()[1] {
+            crate::Predicate::Compare(c) => c,
+            other => panic!("expected comparison, got {other:?}"),
+        };
+        // The cast is gone once it has said the literal's type.
+        match cmp.right().init() {
+            Factor::Const(c) => assert_eq!(
+                c,
+                &Constant::new(DataType::Id128, "340282366920938463463374607431768211455")
+            ),
+            other => panic!("expected Const, got {other:?}"),
+        }
+    }
+
+    /// What an id is refused: an order, arithmetic, a number's place, and
+    /// a number its own.
+    #[rstest::rstest]
+    #[case::ordered("Out(t) :- In(t, n), t < 5.")]
+    #[case::added("Out(t + 1) :- In(t, n).")]
+    #[case::masked("Out(t) :- In(t, n), t band 3 = 1.")]
+    #[case::read_as_a_number("Out(t) :- In(t, n), n = as(t, uint64).")]
+    #[case::made_of_a_number("Out(as(n, id128)) :- In(t, n).")]
+    #[case::hashed_to_64_bits("Out(t) :- In(t, n), n = hash(t).")]
+    #[case::low_bits_of_a_number("Out(t) :- In(t, n), n = id_low(n).")]
+    fn an_id_is_no_number(#[case] rule: &str) {
+        let src = format!(
+            ".decl In(t: id128, n: uint64)\n\
+             .decl Out(t: id128)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             {rule}\n"
+        );
+        assert!(checked(&src).is_err(), "{rule}");
     }
 
     /// Nested UDF call: in `f(1) + x` where `x: int64` and `f: int8 -> int64`,

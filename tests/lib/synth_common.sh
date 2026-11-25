@@ -121,6 +121,7 @@ dl_to_rust_type() {
         float64 | f64)              echo "f64" ;;
         string | symbol)            echo "String" ;;
         bool)                       echo "bool" ;;
+        id128)                      echo "u128" ;;
         *)                          echo "$1" ;;
     esac
 }

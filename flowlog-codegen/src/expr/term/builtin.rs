@@ -134,6 +134,30 @@ impl Codegen {
                 let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
                 Ok(quote! { ::flowlog_runtime::builtin::Ftoi::ftoi(#value) })
             }
+            BuiltinOperator::Hash128 => {
+                // As `hash`, with the digest's first sixteen bytes interned.
+                let mut fields = Vec::with_capacity(args.len());
+                for arg in args {
+                    fields.push(self.arithmetic_to_argument(arg, string_intern, resolve_var)?);
+                }
+                Ok(quote! {
+                    ::flowlog_runtime::hash::Hasher::new() #(.field(#fields))* .finish_id()
+                })
+            }
+            BuiltinOperator::IdWith => {
+                // `Id::with` takes an integer of any type for the width and
+                // for the bits, as the language does.
+                let [id, width, low] = operands(op, args)?;
+                let id = self.arithmetic_to_argument(id, string_intern, resolve_var)?;
+                let width = self.arithmetic_to_argument(width, string_intern, resolve_var)?;
+                let low = self.arithmetic_to_argument(low, string_intern, resolve_var)?;
+                Ok(quote! { ::flowlog_runtime::intern::Id::with(#id, #width, #low) })
+            }
+            BuiltinOperator::IdLow => {
+                let [id] = operands(op, args)?;
+                let id = self.arithmetic_to_argument(id, string_intern, resolve_var)?;
+                Ok(quote! { ::flowlog_runtime::intern::Id::low(#id) })
+            }
         }
     }
 
@@ -229,7 +253,10 @@ pub(super) fn lowers_to_cast(op: BuiltinOperator) -> bool {
         | BuiltinOperator::Min
         | BuiltinOperator::Max
         | BuiltinOperator::ToFloat
-        | BuiltinOperator::Ftoi => false,
+        | BuiltinOperator::Ftoi
+        | BuiltinOperator::Hash128
+        | BuiltinOperator::IdWith
+        | BuiltinOperator::IdLow => false,
     }
 }
 

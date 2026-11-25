@@ -88,7 +88,7 @@ alias_name = @{ identifier ~ ("." ~ identifier)* }
 data_type = { integer8_type | integer16_type | integer32_type | integer64_type
             | uinteger8_type | uinteger16_type | uinteger32_type | uinteger64_type
             | float32_type | float64_type
-            | string_type | bool_type }
+            | string_type | bool_type | id128_type }
 
 // 8-bit signed integer data type
 integer8_type = { "int8" }
@@ -125,6 +125,9 @@ string_type = { "string" | "symbol" }
 
 // Boolean data type
 bool_type = { "bool" }
+
+// 128-bit id data type: compared and joined, never ordered or computed with
+id128_type = { "id128" }
 
 // Constant values
 constant = { boolean | float | integer | string } 

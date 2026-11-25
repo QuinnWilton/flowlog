@@ -5,6 +5,7 @@ use rusqlite::Statement;
 use rusqlite::ToSql;
 
 use crate::error::RuntimeError;
+use crate::intern::Id;
 use crate::intern::Symbol;
 
 /// Binds fields in declaration order. Text is borrowed until SQLite copies it
@@ -111,6 +112,17 @@ impl EncodeField for Symbol {
     }
     fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
         encoder.bind(self.ordinal())
+    }
+}
+
+/// An id is stored as the decimal text of its 128 bits, which no SQLite
+/// integer holds.
+impl EncodeField for Id {
+    fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
+        columns.push((name.to_owned(), Column::Text));
+    }
+    fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        encoder.bind(self.bits().to_string())
     }
 }
 

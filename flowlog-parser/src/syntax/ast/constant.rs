@@ -147,6 +147,7 @@ fn canonical_spelling(text: &str, target: &DataType) -> Option<String> {
         DataType::UInt64 => parsed::<u64>(text),
         DataType::Float32 => parsed::<f32>(text),
         DataType::Float64 => parsed::<f64>(text),
+        DataType::Id128 => parsed::<u128>(text),
         DataType::IntLit
         | DataType::FloatLit
         | DataType::String
@@ -253,6 +254,7 @@ mod tests {
     #[case(DataType::UInt16, "7")]
     #[case(DataType::UInt32, "7")]
     #[case(DataType::UInt64, "7")]
+    #[case(DataType::Id128, "340282366920938463463374607431768211455")] // u128::MAX
     fn pin_int_to_each_width(#[case] target: DataType, #[case] text: &str) {
         let mut c = Constant::new(DataType::IntLit, text);
         c.pin(target.clone(), Span::DUMMY).unwrap();
@@ -277,6 +279,8 @@ mod tests {
     #[case("-1", DataType::UInt8)]
     #[case("8589934592", DataType::Int32)] // 2^33
     #[case("99999999999999999999", DataType::Int64)] // > i64::MAX
+    #[case("340282366920938463463374607431768211456", DataType::Id128)] // 2^128
+    #[case("-1", DataType::Id128)]
     fn pin_out_of_range_is_rejected(#[case] text: &str, #[case] target: DataType) {
         let mut c = Constant::new(DataType::IntLit, text);
         assert_err!(

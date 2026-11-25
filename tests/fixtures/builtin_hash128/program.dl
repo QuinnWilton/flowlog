@@ -1,0 +1,49 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_hash128
+// Feature : `id128` columns and their built-ins. `hash128(v1, ..., vn)` is
+//           the values' 128-bit id as `flowlog_runtime::hash` specifies it,
+//           `id_with(id, width, low)` writes an id's low bits and
+//           `id_low(id)` reads its low 64. The expected ids were computed
+//           on the BEAM with `:crypto.hash(:sha256, encoding)`, so the
+//           fixture checks the specification, not this implementation.
+// Covers  : a constructor's id, an id among another id's values, an id
+//           read from a file joined with the one computed, low bits
+//           written and read, a literal past 64 bits, and two ids that
+//           share their low half held apart.
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Sample(name: string, n: int32, big: int64, x: f64, small: uint8)
+.input Sample(IO="file", filename="Sample.csv", delimiter=",")
+
+.decl Known(id: id128, name: string)
+.input Known(IO="file", filename="Known.csv", delimiter=",")
+
+// 1) A constructor's id: its tag, then its fields.
+.decl Called(id: id128, name: string, n: int32)
+Called(hash128("Called", name, n), name, n) :- Sample(name, n, _, _, _).
+.output Called
+
+// 2) An id among the values: the id of a value that holds another.
+.decl Nested(name: string, id: id128)
+Nested(name, hash128("Nested", id, small)) :- Called(id, name, _), Sample(name, _, _, _, small).
+.output Nested
+
+// 3) An id a file spells is the id a rule computes.
+.decl Back(name: string)
+Back(name) :- Known(id, name), Called(id, _, _).
+.output Back
+
+// 4) An id's low byte written, and read back.
+.decl Tagged(name: string, id: id128, low: uint64)
+Tagged(name, tagged, id_low(tagged) band 255) :- Called(id, name, n), tagged = id_with(id, 8, n).
+.output Tagged
+
+// 5) A literal spells an id past 64 bits.
+.decl Largest(name: string)
+Largest(name) :- Known(id, name), id = 340282366920938463463374607431768211455.
+.output Largest
+
+// 6) Two ids that share their low 64 bits are two ids.
+.decl Apart(a: string, b: string)
+Apart(a, b) :- Known(x, a), Known(y, b), x != y, id_low(x) = id_low(y).
+.output Apart

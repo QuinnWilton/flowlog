@@ -10,6 +10,7 @@ use ordered_float::OrderedFloat;
 use crate::arith::OneZero;
 use crate::error::Position;
 use crate::error::RuntimeError;
+use crate::intern::Id;
 use crate::intern::Symbol;
 use crate::intern::intern;
 use crate::io::input::decode::Decode;
@@ -130,6 +131,25 @@ impl DecodeCell for Symbol {
     #[inline]
     fn decode_cell(cell: &str, _row: &TextRow<'_>, _column: usize) -> Result<Self, RuntimeError> {
         Ok(intern(cell))
+    }
+}
+
+/// An id column: the cell spells the id's 128 bits as a decimal number,
+/// surrounding whitespace ignored as for a number, and becomes the same
+/// [`Id`] a `hash128` of equal bits computed during the run would get.
+impl DecodeCell for Id {
+    #[inline]
+    fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {
+        let cell = cell.trim();
+        match cell.parse::<u128>() {
+            Ok(bits) => Ok(Id::of(bits)),
+            Err(_) => Err(RuntimeError::Malformed {
+                at: row.position()?,
+                column,
+                value: cell.to_owned(),
+                expected: "id128",
+            }),
+        }
     }
 }
 
@@ -297,6 +317,35 @@ mod tests {
     fn an_interned_cell_matches_a_computed_string() {
         let t: (Symbol, i32) = Decode::decode(&row("alpha,1")).expect("row");
         assert_eq!(t, (intern("alpha"), 1));
+    }
+
+    /// An id column yields the key a `hash128` of equal bits would get,
+    /// from any decimal spelling of them up to 128 bits.
+    #[test]
+    fn an_id_cell_matches_a_computed_id() {
+        let t: (Id, Id) =
+            Decode::decode(&row(" 340282366920938463463374607431768211455 ,007")).expect("row");
+        assert_eq!(t, (Id::of(u128::MAX), Id::of(7)));
+    }
+
+    /// An id is no signed number, and none past 128 bits.
+    #[rstest]
+    #[case::negative("-1")]
+    #[case::past_128_bits("340282366920938463463374607431768211456")]
+    #[case::text("x")]
+    #[case::empty("")]
+    fn a_cell_that_spells_no_id_is_refused(#[case] cell: &str) {
+        let err = <(Id,)>::decode(&row(cell)).expect_err("no id");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Malformed {
+                    expected: "id128",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     /// A float column decodes into the wrapper a differential tuple needs.

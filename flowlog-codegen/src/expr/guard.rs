@@ -279,7 +279,10 @@ impl Codegen {
             | BuiltinOperator::Cat
             | BuiltinOperator::Hash
             | BuiltinOperator::Min
-            | BuiltinOperator::Max => Ok(None),
+            | BuiltinOperator::Max
+            | BuiltinOperator::Hash128
+            | BuiltinOperator::IdWith
+            | BuiltinOperator::IdLow => Ok(None),
         }
     }
 }
