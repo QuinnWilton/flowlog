@@ -1,0 +1,63 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : builtin_convert_integer
+// Feature : `to_int8` to `to_uint64`, the conversions from an integer of
+//           one type to an integer of another
+// Covers  : a wider type of the same sign and a signed type wider than an
+//           unsigned one (every row), a narrower type (no row past either
+//           end), an unsigned type of a signed one (no row for a negative
+//           number), a signed type of an unsigned one of its width (no row
+//           past its greatest); in a head, in a comparison and under
+//           arithmetic; and a literal inside and outside its target
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Number(name: string, tiny: int8, n: int32, big: int64, byte: uint8, word: uint32, huge: uint64)
+.input Number(IO="file", filename="Number.csv", delimiter=",")
+
+// 1) A type that holds every value of the operand's converts them all.
+.decl Wider(name: string, tiny: int64, word: int64, byte: int16, wide: uint64)
+Wider(name, to_int64(tiny), to_int64(word), to_int16(byte), to_uint64(byte)) :-
+    Number(name, tiny, _, _, byte, word, _).
+.output Wider
+
+// 2) A narrower type holds some, and the others derive no row.
+.decl Narrower(name: string, big: int8)
+Narrower(name, to_int8(big)) :- Number(name, _, _, big, _, _, _).
+.output Narrower
+
+// 3) No unsigned type holds a negative number.
+.decl Unsigned(name: string, n: uint32)
+Unsigned(name, to_uint32(n)) :- Number(name, _, n, _, _, _, _).
+.output Unsigned
+
+// 4) A signed type holds an unsigned one of its width up to its own greatest.
+.decl Signed(name: string, word: int32)
+Signed(name, to_int32(word)) :- Number(name, _, _, _, _, word, _).
+.output Signed
+
+.decl SignedHuge(name: string, huge: int64)
+SignedHuge(name, to_int64(huge)) :- Number(name, _, _, _, _, _, huge).
+.output SignedHuge
+
+// 5) In a comparison: two columns of two types that hold one number.
+.decl Same(name: string)
+Same(name) :- Number(name, _, n, big, _, _, _), to_int64(n) = big.
+.output Same
+
+// 6) A comparison of a conversion with no value does not hold.
+.decl Small(name: string)
+Small(name) :- Number(name, _, n, _, _, _, _), to_int8(n) < 10.
+.output Small
+
+// 7) Arithmetic across the conversion, at the wider type.
+.decl Product(name: string, product: int64)
+Product(name, to_int64(n) * big) :- Number(name, _, n, big, _, _, _).
+.output Product
+
+// 8) A literal: inside its target, and outside it.
+.decl Literal(name: string, n: uint8)
+Literal(name, to_uint8(200)) :- Number(name, _, _, _, _, _, _).
+.output Literal
+
+.decl Never(name: string, n: int8)
+Never(name, to_int8(300)) :- Number(name, _, _, _, _, _, _).
+.output Never

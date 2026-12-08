@@ -2,7 +2,8 @@
 //!
 //! - [`BuiltinOperator`]: the intrinsic operators (`strlen`, `substr`,
 //!   `ord`, `to_string`, `to_number`, `cat`, `hash`, `min`, `max`,
-//!   `to_float`, `ftoi`, `hash128`, `id_with`, `id_low`).
+//!   `to_float`, `ftoi`, `to_int8` to `to_uint64`, `hash128`, `id_with`,
+//!   `id_low`).
 //! - [`BuiltinCall`]: an operator applied to argument expressions.
 
 use std::fmt;
@@ -49,6 +50,30 @@ pub enum BuiltinOperator {
     /// `ftoi(x) -> int32`: a float with its fraction dropped; partial,
     /// over the domain `flowlog_runtime::builtin::Ftoi` gives.
     Ftoi,
+    /// `to_int8(n) -> int8`: an integer of any type as an `int8`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToInt8,
+    /// `to_int16(n) -> int16`: an integer of any type as an `int16`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToInt16,
+    /// `to_int32(n) -> int32`: an integer of any type as an `int32`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToInt32,
+    /// `to_int64(n) -> int64`: an integer of any type as an `int64`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToInt64,
+    /// `to_uint8(n) -> uint8`: an integer of any type as an `uint8`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToUInt8,
+    /// `to_uint16(n) -> uint16`: an integer of any type as an `uint16`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToUInt16,
+    /// `to_uint32(n) -> uint32`: an integer of any type as an `uint32`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToUInt32,
+    /// `to_uint64(n) -> uint64`: an integer of any type as an `uint64`; partial,
+    /// over the domain `flowlog_runtime::builtin::integer_defined` gives.
+    ToUInt64,
     /// `hash128(v1, ..., vn) -> id128`: a 128-bit id of the values, one
     /// or more of any scalar type, that every engine computes alike, as
     /// `flowlog_runtime::hash` specifies it.
@@ -98,7 +123,15 @@ impl BuiltinOperator {
             BuiltinOperator::Substr
             | BuiltinOperator::ToNumber
             | BuiltinOperator::ToFloat
-            | BuiltinOperator::Ftoi => true,
+            | BuiltinOperator::Ftoi
+            | BuiltinOperator::ToInt8
+            | BuiltinOperator::ToInt16
+            | BuiltinOperator::ToInt32
+            | BuiltinOperator::ToInt64
+            | BuiltinOperator::ToUInt8
+            | BuiltinOperator::ToUInt16
+            | BuiltinOperator::ToUInt32
+            | BuiltinOperator::ToUInt64 => true,
             BuiltinOperator::Strlen
             | BuiltinOperator::Ord
             | BuiltinOperator::ToString
@@ -127,6 +160,14 @@ impl BuiltinOperator {
             BuiltinOperator::Max => "max",
             BuiltinOperator::ToFloat => "to_float",
             BuiltinOperator::Ftoi => "ftoi",
+            BuiltinOperator::ToInt8 => "to_int8",
+            BuiltinOperator::ToInt16 => "to_int16",
+            BuiltinOperator::ToInt32 => "to_int32",
+            BuiltinOperator::ToInt64 => "to_int64",
+            BuiltinOperator::ToUInt8 => "to_uint8",
+            BuiltinOperator::ToUInt16 => "to_uint16",
+            BuiltinOperator::ToUInt32 => "to_uint32",
+            BuiltinOperator::ToUInt64 => "to_uint64",
             BuiltinOperator::Hash128 => "hash128",
             BuiltinOperator::IdWith => "id_with",
             BuiltinOperator::IdLow => "id_low",
@@ -141,7 +182,7 @@ impl BuiltinOperator {
     /// gives their calls a rule of their own (`extremum_call`).
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 14] = [
+        const VALUE_BUILTINS: [BuiltinOperator; 22] = [
             BuiltinOperator::Strlen,
             BuiltinOperator::Substr,
             BuiltinOperator::Ord,
@@ -153,6 +194,14 @@ impl BuiltinOperator {
             BuiltinOperator::Max,
             BuiltinOperator::ToFloat,
             BuiltinOperator::Ftoi,
+            BuiltinOperator::ToInt8,
+            BuiltinOperator::ToInt16,
+            BuiltinOperator::ToInt32,
+            BuiltinOperator::ToInt64,
+            BuiltinOperator::ToUInt8,
+            BuiltinOperator::ToUInt16,
+            BuiltinOperator::ToUInt32,
+            BuiltinOperator::ToUInt64,
             BuiltinOperator::Hash128,
             BuiltinOperator::IdWith,
             BuiltinOperator::IdLow,
@@ -179,6 +228,14 @@ impl BuiltinOperator {
             | BuiltinOperator::Cat
             | BuiltinOperator::ToFloat
             | BuiltinOperator::Ftoi
+            | BuiltinOperator::ToInt8
+            | BuiltinOperator::ToInt16
+            | BuiltinOperator::ToInt32
+            | BuiltinOperator::ToInt64
+            | BuiltinOperator::ToUInt8
+            | BuiltinOperator::ToUInt16
+            | BuiltinOperator::ToUInt32
+            | BuiltinOperator::ToUInt64
             | BuiltinOperator::IdWith
             | BuiltinOperator::IdLow => Arity::Exactly(params),
         }
@@ -294,6 +351,14 @@ impl BuiltinOperator {
             BuiltinOperator::Min | BuiltinOperator::Max => &[NUMBERS, NUMBERS],
             BuiltinOperator::ToFloat => &[TO_FLOAT_INPUTS],
             BuiltinOperator::Ftoi => &[&[DataType::Float32, DataType::Float64]],
+            BuiltinOperator::ToInt8
+            | BuiltinOperator::ToInt16
+            | BuiltinOperator::ToInt32
+            | BuiltinOperator::ToInt64
+            | BuiltinOperator::ToUInt8
+            | BuiltinOperator::ToUInt16
+            | BuiltinOperator::ToUInt32
+            | BuiltinOperator::ToUInt64 => &[INTEGERS],
             BuiltinOperator::Hash128 => &[HASH128_INPUTS],
             BuiltinOperator::IdWith => &[&[DataType::Id128], INTEGERS, INTEGERS],
             BuiltinOperator::IdLow => &[&[DataType::Id128]],
@@ -308,11 +373,20 @@ impl BuiltinOperator {
             BuiltinOperator::Strlen
             | BuiltinOperator::Ord
             | BuiltinOperator::ToNumber
-            | BuiltinOperator::Ftoi => Some(DataType::Int32),
+            | BuiltinOperator::Ftoi
+            | BuiltinOperator::ToInt32 => Some(DataType::Int32),
+            BuiltinOperator::ToInt8 => Some(DataType::Int8),
+            BuiltinOperator::ToInt16 => Some(DataType::Int16),
+            BuiltinOperator::ToInt64 => Some(DataType::Int64),
+            BuiltinOperator::ToUInt8 => Some(DataType::UInt8),
+            BuiltinOperator::ToUInt16 => Some(DataType::UInt16),
+            BuiltinOperator::ToUInt32 => Some(DataType::UInt32),
             BuiltinOperator::Substr | BuiltinOperator::ToString | BuiltinOperator::Cat => {
                 Some(DataType::String)
             }
-            BuiltinOperator::Hash | BuiltinOperator::IdLow => Some(DataType::UInt64),
+            BuiltinOperator::Hash | BuiltinOperator::IdLow | BuiltinOperator::ToUInt64 => {
+                Some(DataType::UInt64)
+            }
             BuiltinOperator::Hash128 | BuiltinOperator::IdWith => Some(DataType::Id128),
             BuiltinOperator::ToFloat => Some(DataType::Float64),
             BuiltinOperator::Min | BuiltinOperator::Max => None,
@@ -427,6 +501,14 @@ mod tests {
     #[case(BuiltinOperator::Max)]
     #[case(BuiltinOperator::ToFloat)]
     #[case(BuiltinOperator::Ftoi)]
+    #[case(BuiltinOperator::ToInt8)]
+    #[case(BuiltinOperator::ToInt16)]
+    #[case(BuiltinOperator::ToInt32)]
+    #[case(BuiltinOperator::ToInt64)]
+    #[case(BuiltinOperator::ToUInt8)]
+    #[case(BuiltinOperator::ToUInt16)]
+    #[case(BuiltinOperator::ToUInt32)]
+    #[case(BuiltinOperator::ToUInt64)]
     #[case(BuiltinOperator::Hash128)]
     #[case(BuiltinOperator::IdWith)]
     #[case(BuiltinOperator::IdLow)]
@@ -491,6 +573,54 @@ mod tests {
         "ftoi",
         Arity::Exactly(1),
         Some(DataType::Int32)
+    )]
+    #[case(
+        BuiltinOperator::ToInt8,
+        "to_int8",
+        Arity::Exactly(1),
+        Some(DataType::Int8)
+    )]
+    #[case(
+        BuiltinOperator::ToInt16,
+        "to_int16",
+        Arity::Exactly(1),
+        Some(DataType::Int16)
+    )]
+    #[case(
+        BuiltinOperator::ToInt32,
+        "to_int32",
+        Arity::Exactly(1),
+        Some(DataType::Int32)
+    )]
+    #[case(
+        BuiltinOperator::ToInt64,
+        "to_int64",
+        Arity::Exactly(1),
+        Some(DataType::Int64)
+    )]
+    #[case(
+        BuiltinOperator::ToUInt8,
+        "to_uint8",
+        Arity::Exactly(1),
+        Some(DataType::UInt8)
+    )]
+    #[case(
+        BuiltinOperator::ToUInt16,
+        "to_uint16",
+        Arity::Exactly(1),
+        Some(DataType::UInt16)
+    )]
+    #[case(
+        BuiltinOperator::ToUInt32,
+        "to_uint32",
+        Arity::Exactly(1),
+        Some(DataType::UInt32)
+    )]
+    #[case(
+        BuiltinOperator::ToUInt64,
+        "to_uint64",
+        Arity::Exactly(1),
+        Some(DataType::UInt64)
     )]
     #[case(
         BuiltinOperator::Hash128,
@@ -600,6 +730,37 @@ mod tests {
             BuiltinOperator::Ftoi.param_types(0).unwrap(),
             [DataType::Float32, DataType::Float64]
         );
+    }
+
+    /// An integer conversion takes an integer of any type, its own among
+    /// them, and nothing else: `to_float` and `ftoi` go between an integer
+    /// and a float.
+    #[rstest]
+    #[case(BuiltinOperator::ToInt8)]
+    #[case(BuiltinOperator::ToInt16)]
+    #[case(BuiltinOperator::ToInt32)]
+    #[case(BuiltinOperator::ToInt64)]
+    #[case(BuiltinOperator::ToUInt8)]
+    #[case(BuiltinOperator::ToUInt16)]
+    #[case(BuiltinOperator::ToUInt32)]
+    #[case(BuiltinOperator::ToUInt64)]
+    fn an_integer_conversion_takes_any_integer_and_nothing_else(#[case] op: BuiltinOperator) {
+        let types = op.param_types(0).unwrap();
+        assert_eq!(
+            types,
+            [
+                DataType::Int8,
+                DataType::Int16,
+                DataType::Int32,
+                DataType::Int64,
+                DataType::UInt8,
+                DataType::UInt16,
+                DataType::UInt32,
+                DataType::UInt64,
+            ]
+        );
+        assert!(op.is_partial());
+        assert_eq!(op.param_types(1), None);
     }
 
     /// A variadic built-in takes any number of arguments from its least,

@@ -5,8 +5,8 @@
 //! `*`, `^`, and `bshl`, with `/` and `%`, undefined for a zero divisor
 //! (float arithmetic is IEEE's, defined everywhere), as
 //! `flowlog_runtime::arith`'s `Checked` answers them, and the built-ins
-//! whose domains `flowlog_runtime::builtin` defines, `to_number` and
-//! `substr`.
+//! whose domains `flowlog_runtime::builtin` defines: `to_number`,
+//! `substr`, `to_float` of a string, `ftoi`, and the integer conversions.
 //!
 //! A partial function is a relation with no row for an input outside its
 //! domain, so a rule derives nothing from a binding that evaluates one
@@ -36,6 +36,7 @@ use crate::expr::term::arithmetic::kv_variable;
 use crate::expr::term::arithmetic::row_variable;
 use crate::expr::term::as_str;
 use crate::expr::term::builtin::index_literal;
+use crate::expr::term::builtin::integer_target;
 use crate::expr::term::builtin::operands;
 use crate::ty::data::KvTypes;
 
@@ -248,6 +249,27 @@ impl Codegen {
                     quote! { ::flowlog_runtime::builtin::Ftoi::ftoi_defined(#value) },
                 ))
             }
+            BuiltinOperator::ToInt8
+            | BuiltinOperator::ToInt16
+            | BuiltinOperator::ToInt32
+            | BuiltinOperator::ToInt64
+            | BuiltinOperator::ToUInt8
+            | BuiltinOperator::ToUInt16
+            | BuiltinOperator::ToUInt32
+            | BuiltinOperator::ToUInt64 => {
+                let [value] = operands(op, args)?;
+                // A target that holds every value of the operand's type
+                // converts them all.
+                let from = self.infer_expr_type(value, types.0, types.1)?;
+                if op.ret_type().is_some_and(|to| holds_every(&to, &from)) {
+                    return Ok(None);
+                }
+                let target = integer_target(op)?;
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(Some(quote! {
+                    ::flowlog_runtime::builtin::integer_defined::<#target, _>(#value)
+                }))
+            }
             BuiltinOperator::ToNumber => {
                 let [s] = operands(op, args)?;
                 if number_literal(s) {
@@ -284,6 +306,35 @@ impl Codegen {
             | BuiltinOperator::IdWith
             | BuiltinOperator::IdLow => Ok(None),
         }
+    }
+}
+
+/// Returns `true` if the integer type `to` holds every value of the
+/// integer type `from`. `false` where either is no integer type.
+fn holds_every(to: &DataType, from: &DataType) -> bool {
+    // The bits of a type's values and whether they are signed.
+    let shape = |ty: &DataType| match ty {
+        DataType::Int8 => Some((8, true)),
+        DataType::Int16 => Some((16, true)),
+        DataType::Int32 => Some((32, true)),
+        DataType::Int64 => Some((64, true)),
+        DataType::UInt8 => Some((8, false)),
+        DataType::UInt16 => Some((16, false)),
+        DataType::UInt32 => Some((32, false)),
+        DataType::UInt64 => Some((64, false)),
+        _ => None,
+    };
+    match (shape(to), shape(from)) {
+        (Some((to_bits, to_signed)), Some((from_bits, from_signed))) => {
+            if to_signed == from_signed {
+                to_bits >= from_bits
+            } else {
+                // An unsigned type holds no negative number, and a signed
+                // one needs a bit more than the unsigned it holds.
+                to_signed && to_bits > from_bits
+            }
+        }
+        _ => false,
     }
 }
 
@@ -588,6 +639,50 @@ mod tests {
     ) {
         let converted = expr(builtin(op, vec![arg]), Vec::new());
         assert_eq!(guard_of(&[converted]), guard);
+    }
+
+    /// An integer conversion is tested where its target leaves out a value
+    /// of the operand's type, an `int32` here, and nowhere else.
+    // Cases: built-in, guard.
+    #[rstest]
+    #[case::narrower(
+        BuiltinOperator::ToInt8,
+        tokens(quote! { ::flowlog_runtime::builtin::integer_defined::<i8, _>(v.0) })
+    )]
+    #[case::unsigned_of_its_width(
+        BuiltinOperator::ToUInt32,
+        tokens(quote! { ::flowlog_runtime::builtin::integer_defined::<u32, _>(v.0) })
+    )]
+    #[case::wider_unsigned(
+        BuiltinOperator::ToUInt64,
+        tokens(quote! { ::flowlog_runtime::builtin::integer_defined::<u64, _>(v.0) })
+    )]
+    #[case::its_own(BuiltinOperator::ToInt32, None)]
+    #[case::wider(BuiltinOperator::ToInt64, None)]
+    fn an_integer_conversion_is_tested_where_its_target_is_no_wider(
+        #[case] op: BuiltinOperator,
+        #[case] guard: Option<String>,
+    ) {
+        let converted = expr(builtin(op, vec![value(0)]), Vec::new());
+        assert_eq!(guard_of(&[converted]), guard);
+    }
+
+    // Cases: target, operand's type, whether the target holds every value.
+    #[rstest]
+    #[case::same(DataType::Int16, DataType::Int16, true)]
+    #[case::wider_signed(DataType::Int64, DataType::Int8, true)]
+    #[case::narrower_signed(DataType::Int8, DataType::Int64, false)]
+    #[case::wider_unsigned(DataType::UInt32, DataType::UInt16, true)]
+    #[case::signed_of_a_narrower_unsigned(DataType::Int64, DataType::UInt32, true)]
+    #[case::signed_of_an_unsigned_of_its_width(DataType::Int32, DataType::UInt32, false)]
+    #[case::unsigned_of_a_signed(DataType::UInt64, DataType::Int8, false)]
+    #[case::no_integer(DataType::Int64, DataType::Float64, false)]
+    fn a_type_holds_every_value_of_a_narrower_one_of_its_sign_or_none(
+        #[case] to: DataType,
+        #[case] from: DataType,
+        #[case] holds: bool,
+    ) {
+        assert_eq!(holds_every(&to, &from), holds);
     }
 
     #[test]

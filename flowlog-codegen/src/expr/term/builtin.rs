@@ -4,7 +4,9 @@ use flowlog_parser::BuiltinOperator;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::TransformationArgument;
+use proc_macro2::Ident;
 use proc_macro2::Literal;
+use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -134,6 +136,21 @@ impl Codegen {
                 let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
                 Ok(quote! { ::flowlog_runtime::builtin::Ftoi::ftoi(#value) })
             }
+            BuiltinOperator::ToInt8
+            | BuiltinOperator::ToInt16
+            | BuiltinOperator::ToInt32
+            | BuiltinOperator::ToInt64
+            | BuiltinOperator::ToUInt8
+            | BuiltinOperator::ToUInt16
+            | BuiltinOperator::ToUInt32
+            | BuiltinOperator::ToUInt64 => {
+                // The step's domain guard has dropped a value the target
+                // does not hold (`crate::expr::guard`).
+                let target = integer_target(op)?;
+                let [value] = operands(op, args)?;
+                let value = self.arithmetic_to_argument(value, string_intern, resolve_var)?;
+                Ok(quote! { ::flowlog_runtime::builtin::to_integer::<#target, _>(#value) })
+            }
             BuiltinOperator::Hash128 => {
                 // As `hash`, with the digest's first sixteen bytes interned.
                 let mut fields = Vec::with_capacity(args.len());
@@ -254,10 +271,52 @@ pub(super) fn lowers_to_cast(op: BuiltinOperator) -> bool {
         | BuiltinOperator::Max
         | BuiltinOperator::ToFloat
         | BuiltinOperator::Ftoi
+        | BuiltinOperator::ToInt8
+        | BuiltinOperator::ToInt16
+        | BuiltinOperator::ToInt32
+        | BuiltinOperator::ToInt64
+        | BuiltinOperator::ToUInt8
+        | BuiltinOperator::ToUInt16
+        | BuiltinOperator::ToUInt32
+        | BuiltinOperator::ToUInt64
         | BuiltinOperator::Hash128
         | BuiltinOperator::IdWith
         | BuiltinOperator::IdLow => false,
     }
+}
+
+/// Returns the Rust type an integer conversion answers, or an internal
+/// error for any other built-in.
+pub(crate) fn integer_target(op: BuiltinOperator) -> Result<Ident, CodegenError> {
+    let name = match op {
+        BuiltinOperator::ToInt8 => "i8",
+        BuiltinOperator::ToInt16 => "i16",
+        BuiltinOperator::ToInt32 => "i32",
+        BuiltinOperator::ToInt64 => "i64",
+        BuiltinOperator::ToUInt8 => "u8",
+        BuiltinOperator::ToUInt16 => "u16",
+        BuiltinOperator::ToUInt32 => "u32",
+        BuiltinOperator::ToUInt64 => "u64",
+        BuiltinOperator::Strlen
+        | BuiltinOperator::Substr
+        | BuiltinOperator::Ord
+        | BuiltinOperator::ToString
+        | BuiltinOperator::ToNumber
+        | BuiltinOperator::Cat
+        | BuiltinOperator::Hash
+        | BuiltinOperator::Min
+        | BuiltinOperator::Max
+        | BuiltinOperator::ToFloat
+        | BuiltinOperator::Ftoi
+        | BuiltinOperator::Hash128
+        | BuiltinOperator::IdWith
+        | BuiltinOperator::IdLow => {
+            return Err(CodegenError::internal(format!(
+                "{op} converts to no integer type"
+            )));
+        }
+    };
+    Ok(Ident::new(name, Span::call_site()))
 }
 
 /// Returns `arg`'s value if it is a bare non-negative integer literal.
@@ -409,6 +468,33 @@ mod tests {
         for string_intern in [false, true] {
             assert_eq!(lower(op, &[value(0)], string_intern), expected.to_string());
         }
+    }
+
+    /// An integer conversion names its target type and leaves the
+    /// operand's to inference, so one function serves every pair.
+    // Cases: built-in, expression.
+    #[rstest]
+    #[case::to_int8(
+        BuiltinOperator::ToInt8,
+        quote! { ::flowlog_runtime::builtin::to_integer::<i8, _>(v.0.clone()) }
+    )]
+    #[case::to_int64(
+        BuiltinOperator::ToInt64,
+        quote! { ::flowlog_runtime::builtin::to_integer::<i64, _>(v.0.clone()) }
+    )]
+    #[case::to_uint16(
+        BuiltinOperator::ToUInt16,
+        quote! { ::flowlog_runtime::builtin::to_integer::<u16, _>(v.0.clone()) }
+    )]
+    #[case::to_uint64(
+        BuiltinOperator::ToUInt64,
+        quote! { ::flowlog_runtime::builtin::to_integer::<u64, _>(v.0.clone()) }
+    )]
+    fn an_integer_conversion_names_its_target(
+        #[case] op: BuiltinOperator,
+        #[case] expected: TokenStream,
+    ) {
+        assert_eq!(lower(op, &[value(0)], false), expected.to_string());
     }
 
     #[test]

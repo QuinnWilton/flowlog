@@ -589,6 +589,40 @@ mod tests {
         assert!(checked(&src("to_float(n), to_float(n)")).is_err());
     }
 
+    /// An integer conversion answers its own type whatever integer it is
+    /// given, so two columns of two types meet under one; it converts no
+    /// float, string or bool.
+    #[test]
+    fn integer_conversions_answer_their_target_types() {
+        let src = |body: &str| {
+            format!(
+                ".decl Item(n: int8, big: int64, u: uint32, x: f64, s: string, b: bool)\n\
+                 .decl Out(a: int64, b: uint8)\n\
+                 .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+                 .output Out\n\
+                 Out(a, b) :- Item(n, big, u, x, s, b0), {body}.\n"
+            )
+        };
+        checked(&src("a = to_int64(n) + big, b = to_uint8(u)")).expect("type-check");
+        checked(&src(
+            "a = to_int64(u) * to_int64(to_int16(n)), b = to_uint8(300)",
+        ))
+        .expect("type-check");
+        checked(&src(
+            "a = big, b = to_uint8(big), to_int32(u) < to_int32(n)",
+        ))
+        .expect("type-check");
+        for call in ["to_int64(x)", "to_int64(s)", "to_int64(b0)"] {
+            assert_err!(
+                checked(&src(&format!("a = {call}, b = to_uint8(n)"))),
+                ParseError::BuiltinArgType { .. }
+            );
+        }
+        // The conversion's type is its target's, not its operand's.
+        assert!(checked(&src("a = to_int32(big), b = to_uint8(n)")).is_err());
+        assert!(checked(&src("a = n + big, b = to_uint8(n)")).is_err());
+    }
+
     /// Arithmetic on a tuple operand is rejected at type-check (a clean
     /// diagnostic, not a generated-Rust `Add`-not-satisfied error).
     #[test]

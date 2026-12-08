@@ -1,12 +1,13 @@
 //! Domains of the partial built-in functions, `to_number`, `substr`,
-//! `to_float`, and `ftoi`, and the conversions between numbers. A partial
+//! `to_float`, `ftoi`, and the integer conversions (`to_int8` to
+//! `to_uint64`), and the conversions between numbers. A partial
 //! function has no value outside its domain, so a rule has no row for a
 //! binding that would evaluate one there; generated code tests these
 //! before it evaluates the call and drops a row that fails.
 //!
-//! `to_float` and `ftoi` are the only ways from one numeric type to
-//! another: `as` casts within one primitive, and arithmetic takes operands
-//! of one type.
+//! `to_float`, `ftoi`, and the integer conversions are the only ways from
+//! one numeric type to another: `as` casts within one primitive, and
+//! arithmetic takes operands of one type.
 //!
 //! [`ToText`] is `to_string`'s text of each column type.
 
@@ -221,6 +222,26 @@ macro_rules! float_ftoi {
 
 float_ftoi!(f32, f64);
 
+/// Returns `true` if an integer conversion to `T` is defined on `value`:
+/// `T` holds the number `value` is. It is the domain of `to_int8` to
+/// `to_uint64`, each over an integer of any type: a conversion is exact
+/// or has no value, as arithmetic whose result leaves its type has none
+/// (`crate::arith`).
+#[must_use]
+#[inline]
+pub fn integer_defined<T, S: TryInto<T>>(value: S) -> bool {
+    value.try_into().is_ok()
+}
+
+/// The number `value` is, as a `T`. Outside the domain
+/// [`integer_defined`] gives it answers `0`; the step's domain guard
+/// drops the row before this runs.
+#[must_use]
+#[inline]
+pub fn to_integer<T: Default, S: TryInto<T>>(value: S) -> T {
+    value.try_into().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -360,6 +381,75 @@ mod tests {
     ) {
         let value = OrderedFloat(value);
         assert_eq!(value.ftoi_defined().then(|| value.ftoi()), expected);
+    }
+
+    /// A wider type of the same sign, and a signed type wider than an
+    /// unsigned one, hold every value: the conversion is the number itself.
+    #[test]
+    fn an_integer_conversion_to_a_type_that_holds_every_value_is_total() {
+        assert_eq!(to_integer::<i64, _>(i32::MIN), -2_147_483_648_i64);
+        assert_eq!(to_integer::<i64, _>(u32::MAX), 4_294_967_295_i64);
+        assert_eq!(to_integer::<u64, _>(u8::MAX), 255_u64);
+        assert_eq!(to_integer::<i16, _>(i16::MIN), i16::MIN);
+        assert!(integer_defined::<i64, _>(i32::MIN));
+        assert!(integer_defined::<i16, _>(u8::MAX));
+        assert!(integer_defined::<i8, _>(i8::MIN));
+    }
+
+    // Cases: value, its `int8` where it has one.
+    #[rstest]
+    #[case::least(-128, Some(-128))]
+    #[case::greatest(127, Some(127))]
+    #[case::zero(0, Some(0))]
+    #[case::past_the_greatest(128, None)]
+    #[case::past_the_least(-129, None)]
+    #[case::far_past(i64::MAX, None)]
+    fn a_narrowing_conversion_has_a_value_where_the_target_holds_the_number(
+        #[case] value: i64,
+        #[case] expected: Option<i8>,
+    ) {
+        assert_eq!(
+            integer_defined::<i8, _>(value).then(|| to_integer::<i8, _>(value)),
+            expected
+        );
+    }
+
+    /// No unsigned type holds a negative number, and a signed type holds
+    /// an unsigned one of its width only up to its own greatest: neither
+    /// conversion reads the bits as the other type would.
+    // Cases: value, its `uint32` where it has one.
+    #[rstest]
+    #[case::negative(-1, None)]
+    #[case::least(i64::MIN, None)]
+    #[case::zero(0, Some(0))]
+    #[case::greatest(4_294_967_295, Some(u32::MAX))]
+    #[case::past_the_greatest(4_294_967_296, None)]
+    fn a_conversion_to_an_unsigned_type_has_no_value_for_a_negative_number(
+        #[case] value: i64,
+        #[case] expected: Option<u32>,
+    ) {
+        assert_eq!(
+            integer_defined::<u32, _>(value).then(|| to_integer::<u32, _>(value)),
+            expected
+        );
+    }
+
+    // Cases: value, its `int32` where it has one.
+    #[rstest]
+    #[case::zero(0, Some(0))]
+    #[case::greatest(2_147_483_647, Some(i32::MAX))]
+    #[case::past_the_greatest(2_147_483_648, None)]
+    #[case::the_unsigned_greatest(u32::MAX, None)]
+    fn a_conversion_from_an_unsigned_type_of_the_same_width_has_half_its_values(
+        #[case] value: u32,
+        #[case] expected: Option<i32>,
+    ) {
+        assert_eq!(
+            integer_defined::<i32, _>(value).then(|| to_integer::<i32, _>(value)),
+            expected
+        );
+        assert!(!integer_defined::<i64, _>(u64::MAX));
+        assert!(!integer_defined::<u64, _>(-1_i8));
     }
 
     /// An `f32` has the domain of the `f64` it widens to.
